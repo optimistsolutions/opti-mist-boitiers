@@ -162,7 +162,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.7i"
+VERSION = "mpp 1.7j"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -642,8 +642,13 @@ def releve_plusieurs(rec, deja=False):
     # Modbus (1/2/3 vues sur chaque prise a Saaba) -> la detection le comptait 3 fois. Desormais une prise Felicity
     # compte les unites REELLEMENT lues (dedoublonnees par le lecteur Felicity), 1 si elle est muette ; la cle
     # esclaves de envoi.conf reste prioritaire (vraies unites en parallele sur une meme prise, ex. Katiana).
+    fel = [tuple(UNITES_PRISE.get(c[1]) or ()) for c in CONVERTISSEURS if c[2] == "FELICITY"]
+    echo = len(fel) >= 2 and len(set(fel)) == 1 and len(fel[0]) > 1     # v1.7j : Saaba, 3 prises voient 1/2/3
+
     def unit(c):
         if c[2] != "FELICITY":
+            return 1
+        if echo:
             return 1
         if ESCLAVES_CONF:
             return len(ESCLAVES_CONF)
@@ -657,7 +662,7 @@ def releve_plusieurs(rec, deja=False):
             val["absents"] = ", ".join(absents)
             val["alerte"] = ((val.get("alerte") + " ; ") if val.get("alerte") else "") + \
                 "convertisseur absent : " + ", ".join(absents)
-        val["convertisseurs_attendus"] = ATTENDUS or (val["convertisseurs_attendus"] + len(absents))
+        val["convertisseurs_attendus"] = (ATTENDUS if ATTENDUS and not echo else 0) or (val["convertisseurs_attendus"] + len(absents))
     # v1.7g (GO S.S. 28/11 20h25, vue par phase) : detail de chaque convertisseur lu, dans l'ordre des noms
     # (FELICITY1, FELICITY2...) -> ond1..ond12 du direct (Boitiers.gs les accepte deja : _w, _v, _dc_w).
     # ondN_w = puissance de sortie (M), ondN_v = tension de sortie (M), ondN_dc_w = solaire (M ou C selon modele),
@@ -1191,8 +1196,8 @@ def diagnostic_prises(rec, budget_s=10.0):
              "conv": sur_prise.get(reel) or []}
         if any(c.endswith(":lu") for c in x["conv"]) or "hidraw" in reel:
             x["verdict"] = "lu" if x["conv"] else "usb_direct"
-            if any(c[1] == port and c[2] == "FELICITY" for c in CONVERTISSEURS or []) and time.time() - t0 < budget_s:
-                x["ident"] = identite_adresses(port)      # v1.7i
+            if any(os.path.realpath(c[1]) == reel and c[2] == "FELICITY" for c in CONVERTISSEURS or []):
+                x["ident"] = identite_adresses(port)      # v1.7i ; v1.7j : hors budget (1 fois / 12 min, 3 requetes)
             out.append(x)
             continue
         essais, recu = [], 0
@@ -1228,7 +1233,8 @@ def diagnostic_prises(rec, budget_s=10.0):
     vus = {n: (x.get("n") if isinstance(x, dict) else "ancien") for n, x in vus.items()}
     v = rec.get("valeurs") or {}
     return {"t": rec.get("horodatage"), "version": VERSION, "duree_s": round(time.time() - t0, 1), "prises": out,
-            "detection": det, "vus": vus, "lus": v.get("convertisseurs_lus"), "attendus": v.get("convertisseurs_attendus")}
+            "detection": det, "vus": vus, "lus": v.get("convertisseurs_lus"), "attendus": v.get("convertisseurs_attendus"),
+            "conf": {"esclaves": ESCLAVES_CONF, "attendus": ATTENDUS}}     # v1.7j
 
 
 def guerir(rec, etat):
