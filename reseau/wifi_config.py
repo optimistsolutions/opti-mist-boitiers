@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Wi-Fi de configuration du boitier - v1.0a du 20/11/2026 (GO S.S. 20/11)
+v1.0k (29/11, GO S.S.) : (1) le Wi-Fi INFO reste ouvert tant qu'une session SSH est active (2 min de plus a chaque
+  fois, plafond 30 min) : a 00h17 le 29/11 il s'est ferme en pleine intervention (M, banc OPTI-111) ;
+  (2) « opti-wifi preparer » : controle avant pose (reglages standard, code technicien) + memoire du banc remise a zero ;
+  « opti-wifi preparer --confirmer » oublie en plus tous les Wi-Fi (boitier pret a poser chez le client).
 v1.0a (20/11 21h20, essai banc opti-098) : au retour en Wi-Fi normal, « netplan apply » relancait wpa_supplicant
   ~90 s plus tard (M, journal 21:13 -> 21:14:36) : l'essai de 75 s echouait meme avec le bon mot de passe.
   Correctif : netplan generate + demarrage direct de netplan-wpa-wlan0 (connexion en 2 s, M) ; essai porte a 120 s ;
@@ -93,6 +97,7 @@ Usage :
   wifi_config.py commande   (minuterie 2 min) consigne du tableau de bord : remise a neuf (boitiers en atelier)
   wifi_config.py pose       dernier rapport de pose (et renvoi s'il n'a pas ete recu)
   wifi_config.py oublier --tout   retire tous les Wi-Fi (client + atelier) : boitier « neuf » avant expedition
+  wifi_config.py preparer [--confirmer]   controle avant pose ; --confirmer : memoire du banc a zero + Wi-Fi oublies
 """
 import html
 import json
@@ -109,7 +114,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "wifi_config 1.0j"
+VERSION = "wifi_config 1.0k"
 IFACE = "wlan0"
 AP_IP = "10.42.0.1"
 CONF = "/etc/opti061"
@@ -930,6 +935,57 @@ def essayer(ap, ssid, mdp):
     return False
 
 
+def ssh_actif():
+    """v1.0k : une session SSH etablie (port 22, etat ESTABLISHED) ?"""
+    for f in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            for l in open(f).read().splitlines()[1:]:
+                c = l.split()
+                if len(c) > 3 and c[1].rsplit(":", 1)[-1] == "0016" and c[3] == "01":
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def preparer(confirmer):
+    """v1.0k : controle avant pose ; avec confirmer : memoire du banc a zero et Wi-Fi oublies."""
+    lire = lambda p: open(p).read() if os.path.exists(p) else ""
+    actif = lambda u: subprocess.run(["systemctl", "is-active", u], capture_output=True, text=True).stdout.strip() == "active"
+    ctl = [("code technicien enregistre", os.path.exists(CODE_TECH)),
+           ("delai de lecture 900 s", "TimeoutStartSec=900" in lire("/etc/systemd/system/opti-mpp.service.d/delai.conf")),
+           ("Wi-Fi sans economie d'energie", actif("opti-wifi-ps.service")),
+           ("mise a jour automatique installee", os.path.exists("/etc/opti-maj/maj.conf"))]
+    if os.path.exists("/etc/systemd/system/cloudflared.service"):
+        ctl += [("tunnel actif", actif("cloudflared")),
+                ("tunnel en HTTP/2", "http2" in lire("/etc/systemd/system/cloudflared.service.d/protocole.conf"))]
+    else:
+        ctl += [("tunnel installe", False)]
+    for nom, ok in ctl:
+        print("  %-36s %s" % (nom, "OK" if ok else "NON"))
+    manque = [n for n, ok in ctl if not ok]
+    if not confirmer:
+        print("Controle seulement. Pour remettre la memoire du banc a zero et oublier les Wi-Fi :")
+        print("  opti-wifi preparer --confirmer   (la session SSH en Wi-Fi tombera : cable branche ou pas besoin d'y revenir)")
+        return 1 if manque else 0
+    if manque and "--forcer" not in sys.argv:
+        print("A COMPLETER AVANT LA POSE : " + ", ".join(manque) + "  (rien n'est change ; --forcer pour passer outre)")
+        return 1
+    for f in ("/var/lib/opti061/vus.json", "/var/lib/opti061/detection.json"):
+        try:
+            os.remove(f)
+            print("  efface :", f)
+        except OSError:
+            pass
+    log("preparation avant pose : %s" % ("OK" if not manque else "a completer : " + ", ".join(manque)))
+    print("PRET A POSER" if not manque else "A COMPLETER AVANT LA POSE : " + ", ".join(manque))
+    print("Wi-Fi oublies dans 5 s ; debrancher le boitier ensuite.")
+    sys.stdout.flush()
+    time.sleep(5)
+    oublier_tout()
+    return 0 if not manque else 1
+
+
 def session(duree=DUREE_S, mode="config"):
     """Ouvre le point d'acces, sert la page, traite les demandes ; ferme au plus tard a DUREE_MAX_S."""
     MODE["m"] = mode                                 # v1.0g
@@ -951,6 +1007,8 @@ def session(duree=DUREE_S, mode="config"):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         while time.time() < fin:
             time.sleep(1)
+            if fin - time.time() < 60 and mode == "info" and time.time() - debut < DUREE_MAX_S - 120 and ssh_actif():
+                fin = time.time() + 120                     # v1.0k : intervention SSH en cours -> on prolonge
             if ETAT["demande"]:
                 ssid, mdp = ETAT["demande"]
                 ETAT["demande"] = None
@@ -1064,6 +1122,8 @@ def main():
             f.write(empreinte_code(c1) + "\n")
         os.replace(CODE_TECH + ".tmp", CODE_TECH)
         print("Code technicien enregistre (empreinte seulement, root 600).")
+    elif a == "preparer":                                # v1.0k
+        sys.exit(preparer("--confirmer" in sys.argv))
     elif a == "commande":                                # v1.0f
         commande()
     elif a == "pose":                                    # v1.0e

@@ -155,14 +155,14 @@ Valeurs (M = verifie sur le banc ; S = a confirmer a l'ecran a la premiere pose)
   unites > 1 : QPGS0..n-1 par convertisseur (production = tension x courant PV, charge = puissance de sortie), S :
   le banc n'a pas de parallele ; a valider a la premiere pose sur site (comparaison a l'ecran a la meme minute).
 """
-import datetime as dt, fcntl, glob, json, os, sys, time, zlib
+import datetime as dt, fcntl, glob, json, os, subprocess, sys, time, zlib
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.7j"
+VERSION = "mpp 1.8"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -1332,6 +1332,78 @@ def vider_minutes():
     return len(lignes)
 
 
+STANDARD_V = "s1"                  # v1.8 (GO S.S. 29/11) : reglages systeme standard, poses par le collecteur lui-meme
+
+
+def standard_boitier():
+    """v1.8 : met le boitier aux reglages standard OPTI-MIST SOLUTIONS, une fois par version (DATA/standard.json).
+    Idempotent, jamais bloquant ; seulement des fichiers de reglage (aucun secret, aucun jeton) :
+      - delai de lecture 900 s (opti-mpp.service.d/delai.conf) : 3 convertisseurs a la detection (Saaba, 4 min 10) ;
+      - tunnel en HTTP/2 si un tunnel est installe (le QUIC est bloque par certaines box 4G, M 29/11) ;
+      - Wi-Fi sans economie d'energie (service opti-wifi-ps) ;
+      - maj_auto.py devient lui-meme une mise a jour approuvable (section ajoutee a /etc/opti-maj/maj.conf)."""
+    p = p_data("standard.json")
+    d = fc.lire_json(p, {}) or {}
+    if d.get("v") == STANDARD_V:
+        return d
+
+    def ecrire(chemin, contenu):
+        try:
+            if open(chemin).read() == contenu:
+                return False
+        except OSError:
+            pass
+        os.makedirs(os.path.dirname(chemin), exist_ok=True)
+        with open(chemin + ".tmp", "w") as f:
+            f.write(contenu)
+        os.replace(chemin + ".tmp", chemin)
+        return True
+    fait, erreurs, recharger, ps, cf = [], [], False, False, False
+    etapes = [
+        ("delai900", "/etc/systemd/system/opti-mpp.service.d/delai.conf", "[Service]\nTimeoutStartSec=900\n", True),
+        ("tunnel_http2", "/etc/systemd/system/cloudflared.service.d/protocole.conf",
+         "[Service]\nEnvironment=TUNNEL_TRANSPORT_PROTOCOL=http2\n", os.path.exists("/etc/systemd/system/cloudflared.service")),
+        ("wifi_sans_veille", "/etc/systemd/system/opti-wifi-ps.service",
+         "[Unit]\nDescription=OPTI-MIST SOLUTIONS - Wi-Fi sans economie d'energie\nAfter=network.target\n[Service]\n"
+         "Type=oneshot\nExecStart=/bin/sh -c 'iw dev wlan0 set power_save off'\nRemainAfterExit=yes\n[Install]\n"
+         "WantedBy=multi-user.target\n", True)]
+    for nom, chemin, contenu, oui in etapes:
+        if not oui:
+            continue
+        try:
+            if ecrire(chemin, contenu):
+                fait.append(nom)
+                recharger = True
+                ps = ps or nom == "wifi_sans_veille"
+                cf = cf or nom == "tunnel_http2"
+        except OSError as e:
+            erreurs.append("%s %s" % (nom, type(e).__name__))
+    try:
+        mc = "/etc/opti-maj/maj.conf"
+        t = open(mc).read()
+        if "[general]" in t and "[composant:maj_auto.py]" not in t and os.path.exists("/opt/opti-maj/maj_auto.py"):
+            with open(mc, "a") as f:
+                f.write("\n[composant:maj_auto.py]\nsource = maj_auto/maj_auto.py\nchemin = /opt/opti-maj/maj_auto.py\n"
+                        "test = /usr/bin/python3 -m py_compile /opt/opti-maj/maj_auto.py\n")
+            fait.append("maj_auto_approuvable")
+    except OSError as e:
+        erreurs.append("maj_conf %s" % type(e).__name__)
+    for cmd, oui in ((["systemctl", "daemon-reload"], recharger), (["systemctl", "enable", "--now", "opti-wifi-ps.service"], ps),
+                     (["systemctl", "restart", "--no-block", "cloudflared"], cf)):
+        if oui:
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=60)
+            except (OSError, subprocess.SubprocessError) as e:
+                erreurs.append("%s %s" % (cmd[1], type(e).__name__))
+    d = {"v": STANDARD_V, "t": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "fait": fait, "erreurs": erreurs}
+    if not erreurs:
+        try:
+            fc.ecrire_json(p, d)
+        except OSError:
+            pass
+    return d
+
+
 def noter_demarrage(rec):
     p = p_data("demarrages.json")
     d = fc.lire_json(p, []) or []
@@ -1359,7 +1431,10 @@ def cycle(t0, force=False, envoyer=True):
     if premier and AUTO:                                  # v1.7b : detection refaite a chaque demarrage
         CONVERTISSEURS = detecter(forcer=True)
     hv = 1 if fc.horloge_ok() else 0                      # v1.7b : heure testee AVANT la lecture
+    t_lect = time.time()
     rec = releve()
+    rec["lecture_s"] = round(time.time() - t_lect, 1)     # v1.8 : chronometrage (ou part le temps ?)
+    rec["avant_lecture_s"] = round(t_lect - t0, 1)
     rec["heure_verifiee"] = hv
     rec["boot"], rec["uptime_s"] = etat["boot"], fc.uptime_s()
     evs = detecter_evenements(rec, etat, premier)
@@ -1380,15 +1455,22 @@ def cycle(t0, force=False, envoyer=True):
             h["disque"] = s["disque_libre_pct"] < 10
             evs.append({"type": "disque_presque_plein", "libre_pct": s["disque_libre_pct"], "etat": "oui" if h["disque"] else "non"})
         rec["sante"] = s
+        try:                                              # v1.8 : reglages standard verifies a chaque releve complet (1 lecture)
+            std = standard_boitier()
+        except Exception as e:
+            std = {"erreur": type(e).__name__}
         try:                                              # v1.7d : diagnostic des prises si un convertisseur manque
             v = rec.get("valeurs") or {}
             manque = (v.get("convertisseurs_lus") is not None and v.get("convertisseurs_attendus") is not None
                       and v["convertisseurs_lus"] < v["convertisseurs_attendus"]) or rec.get("statut") != "OK" \
                      or len(prises()) > len(CONVERTISSEURS or [])
-            if manque and (premier or up - (etat.get("diag_up") or -1e9) >= DIAG_PERIODE_S):
+            if premier or up - (etat.get("diag_up") or -1e9) >= (DIAG_PERIODE_S if manque else 2 * DIAG_PERIODE_S):   # v1.8 : aussi quand tout va bien
                 reste = max(0.0, min(10.0, 32.0 - (time.time() - t0)))    # v1.7f : jamais saute, essais dans le temps restant
                 s["diag"] = diagnostic_prises(rec, budget_s=reste)
                 s["diag"]["releve_s"] = round(time.time() - t0, 1)
+                s["diag"]["chrono"] = {"avant_lecture_s": rec.get("avant_lecture_s"), "lecture_s": rec.get("lecture_s")}   # v1.8
+                s["diag"]["standard"] = std                                                  # v1.8
+                s["diag"]["demarrages"] = [[x.get("t", "")[:16], x.get("up"), x.get("hv")] for x in (fc.lire_json(p_data("demarrages.json"), []) or [])[-5:]]
                 etat["diag_up"] = up if reste >= 6 else up - DIAG_PERIODE_S + 300   # leger : essais complets 5 min apres
         except Exception as e:
             s["diag_erreur"] = type(e).__name__
