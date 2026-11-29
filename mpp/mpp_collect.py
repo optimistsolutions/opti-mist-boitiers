@@ -162,7 +162,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.7g"
+VERSION = "mpp 1.7h"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -638,8 +638,17 @@ def releve_plusieurs(rec, deja=False):
         autres = [n for n in ok if n != CHARGEUR and (par[n].get("batterie_courant_a") or 0) > 1 and (par[n].get("pv_w") or 0) > 50]
         if autres:
             val["alerte"] = "charge par un convertisseur non chargeur : " + ", ".join(autres)
-    unit = lambda c: len(UNITES_PRISE.get(c[1]) or [1]) if c[2] == "FELICITY" else 1          # v1.5d
-    val["convertisseurs_lus"] = sum((par[c[0]].get("convertisseurs_lus") or unit(c)) if c[2] == "FELICITY" else 1
+    # v1.7h (GO S.S. 29/11 02h59, Saaba : « 3/9 lus, 6 absents » faux) : un Felicity repond sur PLUSIEURS adresses
+    # Modbus (1/2/3 vues sur chaque prise a Saaba) -> la detection le comptait 3 fois. Desormais une prise Felicity
+    # compte les unites REELLEMENT lues (dedoublonnees par le lecteur Felicity), 1 si elle est muette ; la cle
+    # esclaves de envoi.conf reste prioritaire (vraies unites en parallele sur une meme prise, ex. Katiana).
+    def unit(c):
+        if c[2] != "FELICITY":
+            return 1
+        if ESCLAVES_CONF:
+            return len(ESCLAVES_CONF)
+        return (par.get(c[0]) or {}).get("convertisseurs_lus") or 1 if c[0] in ok else 1
+    val["convertisseurs_lus"] = sum(((par[c[0]].get("convertisseurs_lus") or 1) if c[2] == "FELICITY" else 1)
                                     for c in CONVERTISSEURS if c[0] in ok)
     val["convertisseurs_attendus"] = sum(unit(c) for c in CONVERTISSEURS)
     if AUTO:                                      # v1.5c : qui manque par rapport aux 7 derniers jours ?
