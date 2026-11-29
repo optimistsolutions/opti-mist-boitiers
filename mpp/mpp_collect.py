@@ -162,7 +162,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.7f"
+VERSION = "mpp 1.7g"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -649,6 +649,16 @@ def releve_plusieurs(rec, deja=False):
             val["alerte"] = ((val.get("alerte") + " ; ") if val.get("alerte") else "") + \
                 "convertisseur absent : " + ", ".join(absents)
         val["convertisseurs_attendus"] = ATTENDUS or (val["convertisseurs_attendus"] + len(absents))
+    # v1.7g (GO S.S. 28/11 20h25, vue par phase) : detail de chaque convertisseur lu, dans l'ordre des noms
+    # (FELICITY1, FELICITY2...) -> ond1..ond12 du direct (Boitiers.gs les accepte deja : _w, _v, _dc_w).
+    # ondN_w = puissance de sortie (M), ondN_v = tension de sortie (M), ondN_dc_w = solaire (M ou C selon modele),
+    # ondN_soc = % batterie annonce par ce convertisseur (M, pour l'alerte d'ecart). L'intensite est calculee a l'ecran (C).
+    for i, n in enumerate(sorted(ok)[:12], 1):
+        c = par.get(n) or {}
+        for src, dst in (("charge_puissance_w", "w"), ("sortie_tension_v", "v"), ("pv_w", "dc_w"),
+                         ("batterie_soc_pct", "soc"), ("charge_apparente_va", "va")):
+            if isinstance(c.get(src), (int, float)):
+                val["ond%d_%s" % (i, dst)] = c[src]
     rec["statut"] = "OK"
     rec["valeurs"] = {k: x for k, x in val.items() if x is not None}
     return rec
