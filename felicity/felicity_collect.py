@@ -543,7 +543,9 @@ def envoyer_direct(rec):
         "valeurs": dict({k: v[k] for k in ("batterie_tension_v", "batterie_soc_pct", "batterie_courant_a", "batterie_puissance_w",
                                            "charge_puissance_w", "charge_apparente_va", "charge_pct", "reseau_tension_v",
                                            "reseau_frequence_hz", "sortie_tension_v", "pv_w",
-                                           "convertisseurs_lus", "convertisseurs_attendus") if k in v}, **etat_secours())}}
+                                           "convertisseurs_lus", "convertisseurs_attendus") if k in v},
+                       **{k: x for k, x in v.items() if k.startswith("ond") and isinstance(x, (int, float))},   # 28/11 : vue par phase
+                       **etat_secours())}}
     for k in ("sante", "evenements", "energie_jour", "heure_verifiee", "absents", "alerte"):   # v1.8 : donnees brutes
         x = rec.get(k, v.get(k))
         if x not in (None, "", []):
