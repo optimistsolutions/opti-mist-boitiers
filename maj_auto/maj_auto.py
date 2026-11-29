@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.1 du 16/11/2026 : retour arriere aussi si le test depasse le delai ; v1.0 GO S.S. 15/11/2026 22h35)
+OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.2 du 29/11/2026 : telechargement limite a 60 s, une 4G
+qui ne repond plus bloquait la mise a jour sans fin, M 29/11 03h10 sur OPTI-111 ; v1.1 du 16/11/2026 : retour arriere aussi si le test depasse le delai ; v1.0 GO S.S. 15/11/2026 22h35)
 
 Le boitier cherche lui-meme ses mises a jour, une fois par jour. AUCUN port ouvert, aucune connexion entrante :
 le boitier sort vers internet comme pour l'envoi de ses releves.
@@ -32,7 +33,7 @@ import sys
 import tempfile
 import urllib.request
 
-VERSION = "1.1 (16/11/2026)"
+VERSION = "1.2 (29/11/2026)"
 CONF = "/etc/opti-maj/maj.conf"
 JOURNAL = "/var/lib/opti-maj/journal.log"
 
@@ -123,7 +124,8 @@ def appliquer(cfg, essai):
         tmp.close()
         remplace = False
         try:
-            urllib.request.urlretrieve(url, tmp.name)
+            with urllib.request.urlopen(url, timeout=60) as rep, open(tmp.name, "wb") as f:   # v1.2 : delai maximum
+                shutil.copyfileobj(rep, f)
             recu = sha(tmp.name)
             if recu != attendu:
                 log("%s : REFUS - empreinte recue %s differente de l'approuvee %s. Rien n'est installe." % (nom, recu[:12], attendu[:12]))
