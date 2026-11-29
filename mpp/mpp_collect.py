@@ -155,14 +155,14 @@ Valeurs (M = verifie sur le banc ; S = a confirmer a l'ecran a la premiere pose)
   unites > 1 : QPGS0..n-1 par convertisseur (production = tension x courant PV, charge = puissance de sortie), S :
   le banc n'a pas de parallele ; a valider a la premiere pose sur site (comparaison a l'ecran a la meme minute).
 """
-import datetime as dt, fcntl, glob, json, os, sys, time
+import datetime as dt, fcntl, glob, json, os, sys, time, zlib
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.7h"
+VERSION = "mpp 1.7i"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -1141,6 +1141,33 @@ def _essai_brut(port, baud, trame, attente):
         os.close(fd)
 
 
+def identite_adresses(port):
+    """v1.7i (GO S.S. 29/11 03h51) : sur une prise Felicity, lit les adresses 1 a 3 (lecture seule, 1 requete chacune,
+    registres 0x1108-0x1116) : SOC, tension et puissance de sortie, courant batterie, + temps de reponse (ms) et une
+    empreinte du bloc. Sert a prouver a distance si un seul cable lit les 3 unites en parallele (valeurs differentes
+    d'une adresse a l'autre = vraies unites ; identiques = echo d'un seul appareil) et a mesurer le cout d'une requete."""
+    out = []
+    try:
+        fc.PORT = port
+        fd = fc.ouvrir()
+        time.sleep(0.3)
+        for a in (1, 2, 3):
+            t = time.time()
+            r = fc.lire(fd, 0x1108, 15, 1, a)
+            ms = int((time.time() - t) * 1000)
+            if not r:
+                out.append([a, None, ms])
+                continue
+            sg = lambda x: x - 0x10000 if x >= 0x8000 else x
+            out.append([a, {"soc": r[3], "v_sortie": round(r[4] / 10.0, 1), "w": r[13], "a_bat": sg(r[1]),
+                            "emp": "%08x" % (zlib.crc32(bytes(str(r), "ascii")) & 0xffffffff)}, ms])
+            time.sleep(0.05)
+        os.close(fd)
+    except OSError as e:
+        out.append(["erreur", type(e).__name__, 0])
+    return out
+
+
 def diagnostic_prises(rec, budget_s=10.0):
     """v1.7d : etat de chaque prise, et essais en lecture seule sur les prises ou rien n'est lu."""
     t0 = time.time()
@@ -1164,6 +1191,8 @@ def diagnostic_prises(rec, budget_s=10.0):
              "conv": sur_prise.get(reel) or []}
         if any(c.endswith(":lu") for c in x["conv"]) or "hidraw" in reel:
             x["verdict"] = "lu" if x["conv"] else "usb_direct"
+            if any(c[1] == port and c[2] == "FELICITY" for c in CONVERTISSEURS or []) and time.time() - t0 < budget_s:
+                x["ident"] = identite_adresses(port)      # v1.7i
             out.append(x)
             continue
         essais, recu = [], 0
