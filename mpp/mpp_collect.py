@@ -2,6 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Lecteur universel : MPP / Voltronic (PI30), SRNE et Felicity (Modbus) - v1.7 du 27/11/2026
+v1.8b (30/11/2026, GO S.S. 16h45) : LECTURE SEULE inchangee pour les convertisseurs.
+  - Wi-Fi alentour : toutes les 15 min, nom, signal, canal, securite de chaque Wi-Fi visible (jamais de mot de passe),
+    moyenne et nombre de fois vu, gardes 7 jours (DATA/wifi_alentour.json) et envoyes avec le diagnostic.
+    Aucun scan quand le Wi-Fi du boitier est ouvert (type AP).
+  - % batterie : ecart entre convertisseurs (soc_ecart_pts) ; reglages a distance recus du tableau de bord
+    (/etc/opti061/reglages_distants.json, cles soc_source = ondN, batteries = A:1;B:2,3) : % de reference choisi,
+    ou un % par batterie (bat_a_soc...) et le % du site = la batterie la plus basse (alerte sur la plus basse).
+    Sans reglage et ecart > 10 points : alerte « source du % a confirmer » (098 CREUSET : 82 / 46 / 46 % le 30/11).
 v1.7 (27/11, GO S.S. 26/11 22h50 ; boitiers poses le 28/11 et ne revenant plus au banc ; audit du 26/11) : le boitier
   capte et garde TOUT en brut ; l'interpretation (codes, alertes, rapports) se fait cote serveur et peut evoluer sans
   toucher aux boitiers poses. Toujours LECTURE SEULE (QPIGS..., QPIRI, QFLAG, QVFW, QBEQI ; Modbus fonction 03).
@@ -162,7 +170,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8a"
+VERSION = "mpp 1.8b"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -565,6 +573,181 @@ def lire_srne(port):
     return {"statut": "OK", "valeurs": val, "brut": {"%04X" % a: r for a, r in blocs.items()}}    # v1.7 : brut garde
 
 
+REGL_DIST = "/etc/opti061/reglages_distants.json"   # v1.8b
+WIFI_PERIODE_S = 900                                # v1.8b
+
+
+def reglages_distants():
+    """v1.8b : reglages recus du tableau de bord (valides a la reception)."""
+    try:
+        r = json.load(open(REGL_DIST))
+        return r if isinstance(r, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def lire_batteries(txt):
+    """v1.8b : « A:1;B:2,3 » -> {"A": [1], "B": [2, 3]} ; None si invalide."""
+    out = {}
+    for part in str(txt or "").replace(" ", "").split(";"):
+        if not part:
+            continue
+        if ":" not in part:
+            return None
+        l, inds = part.split(":", 1)
+        if l not in ("A", "B", "C", "D") or l in out:
+            return None
+        try:
+            xs = [int(x) for x in inds.split(",") if x]
+        except ValueError:
+            return None
+        if not xs or any(x < 1 or x > 12 for x in xs):
+            return None
+        out[l] = xs
+    return out
+
+
+def appliquer_reglages(r):
+    """v1.8b : reglages envoyes par le tableau de bord dans la reponse du direct. Seules les cles connues, valeurs
+    verifiees ; ecrit seulement si ca change. Retourne un texte court pour le releve."""
+    if not isinstance(r, dict):
+        return ""
+    neuf = {}
+    src = str(r.get("soc_source") or "").strip().lower()
+    if src and not (src.startswith("ond") and src[3:].isdigit() and 1 <= int(src[3:]) <= 12):
+        return "reglages=refuses(soc_source)"
+    bat = str(r.get("batteries") or "").strip().upper()
+    if bat and lire_batteries(bat) is None:
+        return "reglages=refuses(batteries)"
+    if src:
+        neuf["soc_source"] = src
+    if bat:
+        neuf["batteries"] = bat
+    if neuf == reglages_distants():
+        return ""
+    os.makedirs(os.path.dirname(REGL_DIST), exist_ok=True)
+    fc.ecrire_json(REGL_DIST, neuf)
+    return "reglages=mis_a_jour"
+
+
+def soc_reference(val):
+    """v1.8b : ecart entre les % annonces par les convertisseurs, % par batterie et % de reference du site."""
+    socs = {i: val["ond%d_soc" % i] for i in range(1, 13) if isinstance(val.get("ond%d_soc" % i), (int, float))}
+    if len(socs) >= 2:
+        val["soc_ecart_pts"] = round(max(socs.values()) - min(socs.values()), 1)
+    R = reglages_distants()
+    grp = lire_batteries(R.get("batteries")) if R.get("batteries") else None
+    src = R.get("soc_source") or ""
+    if grp:
+        bats = {}
+        for l, inds in sorted(grp.items()):
+            xs = [socs[i] for i in inds if i in socs]
+            if xs:
+                bats[l] = round(sum(xs) / len(xs), 1)
+                val["bat_%s_soc" % l.lower()] = bats[l]
+        if bats:
+            val["batterie_soc_pct"] = min(bats.values())          # alerte sur la batterie la plus basse
+        return "batteries " + R.get("batteries")
+    if src and int(src[3:]) in socs:
+        val["batterie_soc_pct"] = socs[int(src[3:])]
+        return "source " + src
+    if (val.get("soc_ecart_pts") or 0) > 10:
+        a = "ecart de %s points entre les %% batterie des convertisseurs (source du %% a confirmer)" % val["soc_ecart_pts"]
+        val["alerte"] = ((val.get("alerte") + " ; ") if val.get("alerte") else "") + a
+    return "automatique"
+
+
+def wifi_alentour():
+    """v1.8b : Wi-Fi visibles autour du boitier (nom, signal, canal, securite ; JAMAIS de mot de passe), toutes les
+    15 min au plus ; aucun scan si le Wi-Fi du boitier est ouvert. Garde 7 jours, 30 noms au plus."""
+    p = p_data("wifi_alentour.json")
+    m = fc.lire_json(p, {}) or {}
+    if time.time() - (m.get("t") or 0) < WIFI_PERIODE_S:
+        return m
+    def iw(*a, t=8):
+        try:
+            return subprocess.run(["iw", "dev", "wlan0"] + list(a), capture_output=True, text=True, timeout=t).stdout or ""
+        except Exception:
+            return ""
+    if "type AP" in iw("info"):
+        return m
+    lien = iw("link")
+    actuel = ""
+    for l in lien.splitlines():
+        if l.strip().startswith("SSID:"):
+            actuel = l.strip()[5:].strip()
+    out = iw("scan", t=25)
+    if not out:
+        time.sleep(2)
+        out = iw("scan", t=25)
+    vus_now = {}
+    blocs, cur = [], None
+    for l in out.splitlines():
+        x = l.strip()
+        if l.startswith("BSS "):
+            cur = {"secu": "ouvert"}
+            blocs.append(cur)
+            continue
+        if cur is None:
+            continue
+        if x.startswith("signal:"):
+            try:
+                cur["dbm"] = float(x.split()[1])
+            except (IndexError, ValueError):
+                pass
+        elif x.startswith("freq:"):
+            try:
+                f = int(float(x.split()[1]))
+                cur["canal"] = (f - 2407) // 5 if f < 3000 else (f - 5000) // 5
+            except (IndexError, ValueError):
+                pass
+        elif x.startswith("RSN:"):
+            cur["secu"] = "WPA2"
+        elif x.startswith("WPA:") and cur["secu"] == "ouvert":
+            cur["secu"] = "WPA"
+        elif x.startswith("SSID:"):
+            cur["ssid"] = x[5:].strip()
+    for c in blocs:                                   # securite lue apres le nom : on traite le bloc entier
+        n = c.get("ssid")
+        if n and "\\x00" not in n and "dbm" in c:
+            if n not in vus_now or c["dbm"] > vus_now[n]["dbm"]:
+                vus_now[n] = c
+    maint = time.time()
+    vus = m.get("vus") or {}
+    for n, c in vus_now.items():
+        d = vus.get(n) or {"n": 0}
+        d["n"] = d.get("n", 0) + 1
+        d["dbm"] = round(c["dbm"])
+        d["moy"] = round(c["dbm"] if d["n"] == 1 else 0.8 * d.get("moy", c["dbm"]) + 0.2 * c["dbm"], 1)
+        d["max"] = max(d.get("max", -999), round(c["dbm"]))
+        d["canal"] = c.get("canal")
+        d["secu"] = c["secu"]
+        d["vu"] = maint
+        vus[n] = d
+    for n in list(vus):
+        if n not in vus_now:
+            vus[n]["dbm"] = None
+        if maint - (vus[n].get("vu") or 0) > 7 * 86400:
+            del vus[n]
+    if len(vus) > 30:
+        for n in sorted(vus, key=lambda k: (vus[k].get("vu") or 0, vus[k].get("moy") or -999))[:len(vus) - 30]:
+            del vus[n]
+    m = {"t": maint, "actuel": actuel, "scans": (m.get("scans") or 0) + 1, "vus": vus, "ok": bool(out)}
+    try:
+        fc.ecrire_json(p, m)
+    except OSError:
+        pass
+    return m
+
+
+def wifi_pour_diag(m):
+    """v1.8b : forme courte pour le diagnostic (10 Wi-Fi les mieux recus en moyenne)."""
+    vus = (m or {}).get("vus") or {}
+    l = sorted(vus.items(), key=lambda kv: -(kv[1].get("moy") if kv[1].get("moy") is not None else -999))[:10]
+    return {"actuel": (m or {}).get("actuel", "")[:32], "scans": (m or {}).get("scans", 0),
+            "l": [[n[:24], d.get("dbm"), d.get("moy"), d.get("canal"), d.get("secu"), d.get("n")] for n, d in l]}
+
+
 def releve_plusieurs(rec, deja=False):
     """v1.2 : un cable par convertisseur ; chacun lu seul, puis additionne."""
     global CONVERTISSEURS
@@ -673,6 +856,10 @@ def releve_plusieurs(rec, deja=False):
                          ("batterie_soc_pct", "soc"), ("charge_apparente_va", "va")):
             if isinstance(c.get(src), (int, float)):
                 val["ond%d_%s" % (i, dst)] = c[src]
+    try:                                          # v1.8b : % batterie de reference (jamais bloquant)
+        rec["soc_reference"] = soc_reference(val)
+    except Exception as e:
+        rec["soc_reference"] = "erreur %s" % type(e).__name__
     rec["statut"] = "OK"
     rec["valeurs"] = {k: x for k, x in val.items() if x is not None}
     return rec
@@ -1471,6 +1658,10 @@ def cycle(t0, force=False, envoyer=True):
             std = standard_boitier()
         except Exception as e:
             std = {"erreur": type(e).__name__}
+        try:                                              # v1.8b : Wi-Fi alentour (15 min au plus, jamais bloquant)
+            wifi = wifi_alentour()
+        except Exception as e:
+            wifi = {"erreur": type(e).__name__}
         try:                                              # v1.7d : diagnostic des prises si un convertisseur manque
             v = rec.get("valeurs") or {}
             manque = (v.get("convertisseurs_lus") is not None and v.get("convertisseurs_attendus") is not None
@@ -1482,6 +1673,8 @@ def cycle(t0, force=False, envoyer=True):
                 s["diag"]["releve_s"] = round(time.time() - t0, 1)
                 s["diag"]["chrono"] = {"avant_lecture_s": rec.get("avant_lecture_s"), "lecture_s": rec.get("lecture_s")}   # v1.8
                 s["diag"]["standard"] = std                                                  # v1.8
+                s["diag"]["wifi"] = wifi_pour_diag(wifi) if "erreur" not in wifi else wifi   # v1.8b
+                s["diag"]["batterie"] = {"ref": rec.get("soc_reference"), "regl": reglages_distants()}   # v1.8b
                 s["diag"]["demarrages"] = [[x.get("t", "")[:16], x.get("up"), x.get("hv")] for x in (fc.lire_json(p_data("demarrages.json"), []) or [])[-5:]]
                 etat["diag_up"] = up if reste >= 6 else up - DIAG_PERIODE_S + 300   # leger : essais complets 5 min apres
         except Exception as e:
@@ -1514,6 +1707,12 @@ def cycle(t0, force=False, envoyer=True):
             try:                                          # v1.7b : une erreur d'envoi ne tue jamais le cycle
                 rec["direct"] = fc.envoyer_direct(rec)
                 accuser_evenements()
+                try:                                      # v1.8b : reglages a distance (reponse du tableau de bord)
+                    x = appliquer_reglages(fc.REPONSE_DIRECT.get("reglages"))
+                    if x:
+                        rec["reglages"] = x
+                except Exception as e:
+                    rec["reglages"] = "reglages=erreur(%s)" % type(e).__name__
             except Exception as e:
                 rec["direct"] = "direct=erreur(%s)" % e.__class__.__name__
             surveiller_reseau(rec, etat)                  # v1.7b
