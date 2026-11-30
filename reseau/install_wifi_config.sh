@@ -72,9 +72,9 @@ case "$1" in
                && echo "Ouverture lancee (15 min). Suivi : opti-wifi journal" ;;
   info)      systemd-run --unit=opti-wifi-info --collect /usr/bin/python3 /opt/opti061/wifi_config.py info >/dev/null \
                && echo "Wi-Fi de consultation ouvert 10 min. Suivi : opti-wifi journal" ;;
-  etiquette|etat|oublier|pose|code) exec /usr/bin/python3 /opt/opti061/wifi_config.py "$@" ;;
+  etiquette|etat|oublier|pose|code|preparer) exec /usr/bin/python3 /opt/opti061/wifi_config.py "$@" ;;
   journal)   journalctl -t opti-wifi -n 30 --no-pager ;;
-  *) echo "Usage : opti-wifi etat | ouvrir | etiquette | journal | oublier NOM_DU_WIFI | oublier --tout | pose | info | code" ;;
+  *) echo "Usage : opti-wifi etat | ouvrir | etiquette | journal | oublier NOM_DU_WIFI | oublier --tout | pose | info | code | preparer [--confirmer]" ;;
 esac
 EOF
 chmod 755 /usr/local/bin/opti-wifi
