@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.2 du 29/11/2026 : telechargement limite a 60 s, une 4G
+OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.2a du 30/11/2026 : tableau de bord injoignable (4G instable, erreur SSL M 30/11 10h09) -> 2 essais puis
+sortie propre, sans trace d'erreur ; v1.2 du 29/11/2026 : telechargement limite a 60 s, une 4G
 qui ne repond plus bloquait la mise a jour sans fin, M 29/11 03h10 sur OPTI-111 ; v1.1 du 16/11/2026 : retour arriere aussi si le test depasse le delai ; v1.0 GO S.S. 15/11/2026 22h35)
 
 Le boitier cherche lui-meme ses mises a jour, une fois par jour. AUCUN port ouvert, aucune connexion entrante :
@@ -31,9 +32,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
-VERSION = "1.2 (29/11/2026)"
+VERSION = "1.2a (30/11/2026)"
 CONF = "/etc/opti-maj/maj.conf"
 JOURNAL = "/var/lib/opti-maj/journal.log"
 
@@ -100,7 +102,17 @@ def sha(chemin):
 
 
 def appliquer(cfg, essai):
-    appr = approbations(cfg)
+    appr = None
+    for k in range(2):                                    # v1.2a : reseau instable -> 2 essais, puis sortie propre
+        try:
+            appr = approbations(cfg)
+            break
+        except (OSError, ValueError, RuntimeError) as e:
+            log("tableau de bord injoignable (%s), essai %d/2." % (type(e).__name__, k + 1))
+            time.sleep(20 if k == 0 else 0)
+    if appr is None:
+        log("Mise a jour reportee a la prochaine verification.")
+        return 0
     if not appr:
         log("Aucune mise a jour approuvee pour %s." % cfg["code"])
         return 0
