@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Wi-Fi de configuration du boitier - v1.0a du 20/11/2026 (GO S.S. 20/11)
+v1.0l (30/11, GO S.S. 10h23) : CODE TECHNICIEN COMMUN, change a distance : empreinte renforcee (PBKDF2, format p2$...),
+  10 caracteres minimum ; le tableau de bord peut envoyer la nouvelle empreinte avec la consigne (jamais le code) ;
+  l'ancienne empreinte reste acceptee jusqu'au remplacement.
 v1.0k (29/11, GO S.S.) : (1) le Wi-Fi INFO reste ouvert tant qu'une session SSH est active (2 min de plus a chaque
   fois, plafond 30 min) : a 00h17 le 29/11 il s'est ferme en pleine intervention (M, banc OPTI-111) ;
   (2) « opti-wifi preparer » : controle avant pose (reglages standard, code technicien) + memoire du banc remise a zero ;
@@ -114,7 +117,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "wifi_config 1.0k"
+VERSION = "wifi_config 1.0l"
 IFACE = "wlan0"
 AP_IP = "10.42.0.1"
 CONF = "/etc/opti061"
@@ -181,13 +184,34 @@ def empreinte_code(code):
     return hashlib.sha256(("opti-mist|" + code.strip()).encode("utf-8")).hexdigest()
 
 
+def empreinte_code_p2(code):
+    """v1.0l : empreinte renforcee du code commun (PBKDF2-SHA256, 200 000 tours) : p2$<64 hex>."""
+    import hashlib
+    return "p2$" + hashlib.pbkdf2_hmac("sha256", code.strip().encode("utf-8"), b"opti-mist-code-technicien-v2", 200000).hex()
+
+
+EMPREINTE_P2 = re.compile(r"^p2\$[0-9a-f]{64}$")
+
+
 def code_technicien_ok(code):
     import hmac
     try:
         attendu = open(CODE_TECH).read().strip()
     except OSError:
         return False
-    return bool(code) and hmac.compare_digest(attendu, empreinte_code(code))
+    if not code:
+        return False
+    if attendu.startswith("p2$"):
+        return hmac.compare_digest(attendu, empreinte_code_p2(code))
+    return hmac.compare_digest(attendu, empreinte_code(code))
+
+
+def ecrire_empreinte(e):
+    os.makedirs(CONF, exist_ok=True)
+    fd = os.open(CODE_TECH + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(e + "\n")
+    os.replace(CODE_TECH + ".tmp", CODE_TECH)
 
 
 def ssid_config():
@@ -585,9 +609,19 @@ def commande():
         return json.loads(urllib.request.urlopen(req, timeout=20).read().decode("utf-8"))
     ip = {k: v[0] for k, v in adresses().items()}       # v1.0i : adresses du boitier (cable / Wi-Fi) pour sa carte
     try:
-        c = (poster({"ip": ip, "version": VERSION}) or {}).get("commande") or {}
+        rep = poster({"ip": ip, "version": VERSION}) or {}
     except Exception:
         return
+    e = str(rep.get("code_empreinte") or "")             # v1.0l : code technicien commun change a distance
+    if EMPREINTE_P2.match(e):
+        try:
+            actuel = open(CODE_TECH).read().strip() if os.path.exists(CODE_TECH) else ""
+            if actuel != e:
+                ecrire_empreinte(e)
+                log("code technicien commun mis a jour par le tableau de bord (empreinte %s...)" % e[3:11])
+        except OSError as x:
+            log("code technicien : ecriture impossible (%s)" % type(x).__name__)
+    c = rep.get("commande") or {}
     if c.get("action") != "remise_a_neuf" or not c.get("id"):
         return
     cable = any(i.startswith(("end", "eth")) for i in adresses())
@@ -1112,16 +1146,16 @@ def main():
         session(max(5, min(mn, 30)) * 60, mode="info")
     elif a == "code":                                    # v1.0h : saisie du code technicien (jamais affiche)
         import getpass
-        c1 = getpass.getpass("Code technicien (6 caracteres ou plus) : ")
+        c1 = getpass.getpass("Code technicien commun (10 caracteres ou plus) : ")
         c2 = getpass.getpass("Retaper le code : ")
-        if c1 != c2 or len(c1.strip()) < 6:
-            sys.exit("Codes differents ou trop courts : rien n'est change.")
-        os.makedirs(CONF, exist_ok=True)
-        fd = os.open(CODE_TECH + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(empreinte_code(c1) + "\n")
-        os.replace(CODE_TECH + ".tmp", CODE_TECH)
+        if c1 != c2 or len(c1.strip()) < 10:
+            sys.exit("Codes differents ou trop courts (10 caracteres minimum) : rien n'est change.")
+        e = empreinte_code_p2(c1)
+        ecrire_empreinte(e)
         print("Code technicien enregistre (empreinte seulement, root 600).")
+        if "--empreinte" in sys.argv:                    # v1.0l : a reporter dans le tableau de bord (pas le code)
+            print("Empreinte a reporter dans Approbations.gs (CODE_TECH_EMPREINTE) :")
+            print(e)
     elif a == "preparer":                                # v1.0k
         sys.exit(preparer("--confirmer" in sys.argv))
     elif a == "commande":                                # v1.0f
