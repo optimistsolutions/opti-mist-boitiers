@@ -2,7 +2,14 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Lecteur universel : MPP / Voltronic (PI30), SRNE et Felicity (Modbus) - v1.7 du 27/11/2026
-v1.8c (01/12/2026, GO S.S. 00h28, audit 48 h : Saaba 7,5 releves/h au lieu de 12) : une prise Felicity qui repond sur
+v1.8d (01/12/2026, GO S.S. 10h24) : AUTODIAGNOSTIC a chaque releve complet (sante.autodiag, envoye avec le direct) :
+  une ligne par point [point, niveau 0 ok / 1 attention / 2 defaut, texte] : releve, convertisseurs lus / installes
+  (nombre installe = reglage a distance « installes », sert seulement a COMPARER, jamais a la detection), signal du
+  Wi-Fi utilise, % batterie, mise a jour, tunnel, horloge, temperature, disque, evenements Wi-Fi (bascule, preference).
+  Wi-Fi alentour : nom decode (\x20 = espace), Wi-Fi connus du boitier marques (7e colonne du diagnostic).
+  RESEAU : direct en echec depuis 30 min -> Wi-Fi relance (reassociation, sans redemarrer), toutes les 30 min ;
+  redemarrage apres 2 h au lieu de 6 h, au plus toutes les 6 h au lieu de 12 h (OPTI-098 muet 19 h le 30/11).
+v1.8c (01/12/2026, GO S.S. 00h28, audit 48 h : OPTI-112 7,5 releves/h au lieu de 12) : une prise Felicity qui repond sur
   plusieurs adresses avec un bloc IDENTIQUE (empreinte des registres 0x1108-0x1116) est un ECHO d'un seul appareil :
   une seule adresse est lue. Verifie une fois par detection (cle echo_v) ; vraies unites en parallele (blocs
   differents) gardees toutes ; esclaves de envoi.conf toujours prioritaire. Lecture seule.
@@ -13,7 +20,7 @@ v1.8b (30/11/2026, GO S.S. 16h45) : LECTURE SEULE inchangee pour les convertisse
   - % batterie : ecart entre convertisseurs (soc_ecart_pts) ; reglages a distance recus du tableau de bord
     (/etc/opti061/reglages_distants.json, cles soc_source = ondN, batteries = A:1;B:2,3) : % de reference choisi,
     ou un % par batterie (bat_a_soc...) et le % du site = la batterie la plus basse (alerte sur la plus basse).
-    Sans reglage et ecart > 10 points : alerte « source du % a confirmer » (098 CREUSET : 82 / 46 / 46 % le 30/11).
+    Sans reglage et ecart > 10 points : alerte « source du % a confirmer » (OPTI-098 : 82 / 46 / 46 % le 30/11).
 v1.7 (27/11, GO S.S. 26/11 22h50 ; boitiers poses le 28/11 et ne revenant plus au banc ; audit du 26/11) : le boitier
   capte et garde TOUT en brut ; l'interpretation (codes, alertes, rapports) se fait cote serveur et peut evoluer sans
   toucher aux boitiers poses. Toujours LECTURE SEULE (QPIGS..., QPIRI, QFLAG, QVFW, QBEQI ; Modbus fonction 03).
@@ -50,7 +57,7 @@ v1.7e (27/11 17h05, GO S.S. 17h04, cas OPTI-108 « 2 / 8 » et OPTI-098 « 3 / 4
   Desormais un nom n'est attendu que s'il a ete lu au moins 60 fois (60 min) ou s'il fait partie des convertisseurs
   detectes ; vus.json garde le nombre de lectures. Le diagnostic des prises joint aussi la detection (nom, prise, type,
   adresses Modbus) et la memoire des noms vus, pour comprendre a distance un comptage anormal.
-v1.7d (27/11 16h, GO S.S. 15h54, cas OPTI-098 CREUSET : Felicity jamais reconnu, 2 convertisseurs sur 3) :
+v1.7d (27/11 16h, GO S.S. 15h54, cas OPTI-OPTI-098 : Felicity jamais reconnu, 2 convertisseurs sur 3) :
   DIAGNOSTIC DES PRISES A DISTANCE, sans port ouvert : quand un convertisseur attendu manque ou qu'une prise ne donne
   rien, le releve complet joint (sante.diag, au plus toutes les 30 min) pour chaque prise : adaptateur USB (fabricant,
   modele, pilote), convertisseur lu dessus, et pour une prise muette des essais en LECTURE SEULE (QPI a 2400 bauds,
@@ -167,14 +174,14 @@ Valeurs (M = verifie sur le banc ; S = a confirmer a l'ecran a la premiere pose)
   unites > 1 : QPGS0..n-1 par convertisseur (production = tension x courant PV, charge = puissance de sortie), S :
   le banc n'a pas de parallele ; a valider a la premiere pose sur site (comparaison a l'ecran a la meme minute).
 """
-import datetime as dt, fcntl, glob, json, os, subprocess, sys, time, zlib
+import datetime as dt, fcntl, glob, json, os, re, subprocess, sys, time, zlib
 
 ICI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8c"
+VERSION = "mpp 1.8d"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -654,6 +661,15 @@ def appliquer_reglages(r):
     bat = str(r.get("batteries") or "").strip().upper()
     if bat and lire_batteries(bat) is None:
         return "reglages=refuses(batteries)"
+    ins = r.get("installes")                          # v1.8d : nombre installe (comparaison seulement)
+    if ins not in (None, ""):
+        try:
+            ins = int(ins)
+        except (TypeError, ValueError):
+            return "reglages=refuses(installes)"
+        if not 1 <= ins <= 12:
+            return "reglages=refuses(installes)"
+        neuf["installes"] = ins
     if src:
         neuf["soc_source"] = src
     if bat:
@@ -690,6 +706,29 @@ def soc_reference(val):
         a = "ecart de %s points entre les %% batterie des convertisseurs (source du %% a confirmer)" % val["soc_ecart_pts"]
         val["alerte"] = ((val.get("alerte") + " ; ") if val.get("alerte") else "") + a
     return "automatique"
+
+
+def decoder_ssid(s):
+    """v1.8d : iw echappe les octets non imprimables (\\x20 = espace) -> nom reel."""
+    try:
+        b = re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]), s.encode("utf-8"))
+        return b.decode("utf-8", "replace").strip()
+    except Exception:
+        return s
+
+
+def wifi_connus():
+    """v1.8d : noms des Wi-Fi enregistres dans le boitier (wpa_cli ; jamais de mot de passe)."""
+    try:
+        out = subprocess.run(["wpa_cli", "-i", "wlan0", "list_networks"], capture_output=True, text=True, timeout=8).stdout
+    except Exception:
+        return []
+    noms = []
+    for l in out.splitlines()[1:]:
+        c = l.split("\t")
+        if len(c) >= 2 and c[1]:
+            noms.append(decoder_ssid(c[1]))
+    return noms
 
 
 def wifi_alentour():
@@ -741,7 +780,7 @@ def wifi_alentour():
         elif x.startswith("WPA:") and cur["secu"] == "ouvert":
             cur["secu"] = "WPA"
         elif x.startswith("SSID:"):
-            cur["ssid"] = x[5:].strip()
+            cur["ssid"] = decoder_ssid(x[5:].strip())   # v1.8d
     for c in blocs:                                   # securite lue apres le nom : on traite le bloc entier
         n = c.get("ssid")
         if n and "\\x00" not in n and "dbm" in c:
@@ -767,7 +806,12 @@ def wifi_alentour():
     if len(vus) > 30:
         for n in sorted(vus, key=lambda k: (vus[k].get("vu") or 0, vus[k].get("moy") or -999))[:len(vus) - 30]:
             del vus[n]
-    m = {"t": maint, "actuel": actuel, "scans": (m.get("scans") or 0) + 1, "vus": vus, "ok": bool(out)}
+    for n in list(vus):                               # v1.8d : anciens noms non decodes (\x20) remplaces
+        if "\\x" in n and decoder_ssid(n) != n:
+            vus.setdefault(decoder_ssid(n), vus[n])
+            del vus[n]
+    m = {"t": maint, "actuel": decoder_ssid(actuel), "scans": (m.get("scans") or 0) + 1, "vus": vus, "ok": bool(out),
+         "connus": wifi_connus()[:10]}
     try:
         fc.ecrire_json(p, m)
     except OSError:
@@ -780,7 +824,119 @@ def wifi_pour_diag(m):
     vus = (m or {}).get("vus") or {}
     l = sorted(vus.items(), key=lambda kv: -(kv[1].get("moy") if kv[1].get("moy") is not None else -999))[:10]
     return {"actuel": (m or {}).get("actuel", "")[:32], "scans": (m or {}).get("scans", 0),
-            "l": [[n[:24], d.get("dbm"), d.get("moy"), d.get("canal"), d.get("secu"), d.get("n")] for n, d in l]}
+            "l": [[n[:24], d.get("dbm"), d.get("moy"), d.get("canal"), d.get("secu"), d.get("n"),
+                   1 if n in ((m or {}).get("connus") or []) else 0] for n, d in l],
+            "t": round((m or {}).get("t") or 0)}
+
+
+WIFI_EVTS = "/var/lib/opti-mist/wifi_evenements.json"   # v1.8d : ecrit par wifi_config 1.0n (bascule, preference)
+MAJ_JOURNAL = "/var/lib/opti-maj/journal.log"
+
+
+def derniere_ligne(chemin, motif=None, n=4000):
+    try:
+        with open(chemin, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - n))
+            ls = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return ""
+    ls = [l for l in ls if (motif is None or motif in l)]
+    return ls[-1] if ls else ""
+
+
+def installer_commandes():
+    """v1.8d : commandes locales pour le technicien (creees une fois, sans toucher aux autres) :
+    optiwifi = Wi-Fi alentour du plus fort au plus faible ; optidiag = autodiagnostic du dernier releve."""
+    for nom, opt in (("optiwifi", "--wifi"), ("optidiag", "--autodiag")):
+        c = "/usr/local/bin/" + nom
+        if not os.path.exists(c):
+            try:
+                with open(c, "w") as f:
+                    f.write("#!/bin/sh\nexec /usr/bin/python3 /opt/opti061/mpp_collect.py %s\n" % opt)
+                os.chmod(c, 0o755)
+            except OSError:
+                pass
+
+
+def autodiagnostic(rec, s, wifi):
+    """v1.8d : le boitier se controle lui-meme. [[point, niveau, texte]] ; niveau 0 ok, 1 attention, 2 defaut.
+    Jamais bloquant : un point qui plante est simplement omis."""
+    out = []
+    v = rec.get("valeurs") or {}
+    R = reglages_distants()
+    def ajoute(point, niv, txt):
+        out.append([point, niv, str(txt)[:90]])
+    try:
+        ajoute("releve", 0 if rec.get("statut") == "OK" else 2, rec.get("statut") or "?")
+    except Exception:
+        pass
+    try:
+        lus = v.get("convertisseurs_lus")
+        ins = R.get("installes")
+        if ins and lus is not None:
+            ajoute("convertisseurs", 0 if lus >= ins else 2, "%s lus / %s installes" % (lus, ins))
+        elif lus is not None:
+            ajoute("convertisseurs", 1, "%s lus (nombre installe non renseigne)" % lus)
+    except Exception:
+        pass
+    try:
+        if wifi and "erreur" not in wifi:
+            act = wifi.get("actuel") or ""
+            d = (wifi.get("vus") or {}).get(act) or {}
+            sig = d.get("moy") if d.get("moy") is not None else d.get("dbm")
+            if act and sig is not None:
+                ajoute("wifi", 0 if sig > -75 else (1 if sig > -80 else 2), "%s %d dBm" % (act[:24], round(sig)))
+            elif not act:
+                ajoute("wifi", 1, "pas de Wi-Fi (cable ou Wi-Fi de consultation)")
+    except Exception:
+        pass
+    try:
+        e = v.get("soc_ecart_pts")
+        if e is not None:
+            regle = bool(R.get("soc_source") or R.get("batteries"))
+            ajoute("batterie", 0 if (e <= 10 or regle) else 1,
+                   "ecart %s pts%s" % (e, " (reglage %s)" % (R.get("soc_source") or R.get("batteries")) if regle else ""))
+    except Exception:
+        pass
+    try:
+        l = derniere_ligne(MAJ_JOURNAL)
+        if l:
+            mauvais = any(x in l for x in ("refus", "retour", "ECHEC", "echec"))
+            ajoute("mise_a_jour", 1 if mauvais else 0, l[:90])
+    except Exception:
+        pass
+    try:
+        a = subprocess.run(["systemctl", "is-active", "cloudflared"], capture_output=True, text=True, timeout=5).stdout.strip()
+        ajoute("tunnel", 0 if a == "active" else 1, a or "absent")
+    except Exception:
+        pass
+    try:
+        ajoute("horloge", 0 if rec.get("heure_verifiee") else 1, "synchronisee" if rec.get("heure_verifiee") else "non verifiee")
+    except Exception:
+        pass
+    try:
+        c = s.get("cpu_c")
+        if c is not None:
+            ajoute("temperature", 0 if c < 70 else (1 if c < 80 else 2), "%s C" % c)
+    except Exception:
+        pass
+    try:
+        d = s.get("disque_libre_pct")
+        if d is not None:
+            ajoute("disque", 0 if d >= 20 else (1 if d >= 10 else 2), "%s %% libre" % d)
+    except Exception:
+        pass
+    try:
+        ev = fc.lire_json(WIFI_EVTS, []) or []
+        if ev:
+            x = ev[-1]
+            if time.time() - (x.get("t") or 0) < 6 * 3600:
+                ajoute("wifi_evt", 0 if x.get("ok") else 1, "%s %s -> %s (%s)" % (
+                    x.get("type", "?"), (x.get("de") or "?")[:20], (x.get("vers") or "?")[:20], "ok" if x.get("ok") else "echec"))
+    except Exception:
+        pass
+    return out
 
 
 def releve_plusieurs(rec, deja=False):
@@ -856,12 +1012,12 @@ def releve_plusieurs(rec, deja=False):
         autres = [n for n in ok if n != CHARGEUR and (par[n].get("batterie_courant_a") or 0) > 1 and (par[n].get("pv_w") or 0) > 50]
         if autres:
             val["alerte"] = "charge par un convertisseur non chargeur : " + ", ".join(autres)
-    # v1.7h (GO S.S. 29/11 02h59, Saaba : « 3/9 lus, 6 absents » faux) : un Felicity repond sur PLUSIEURS adresses
-    # Modbus (1/2/3 vues sur chaque prise a Saaba) -> la detection le comptait 3 fois. Desormais une prise Felicity
+    # v1.7h (GO S.S. 29/11 02h59, OPTI-112 : « 3/9 lus, 6 absents » faux) : un Felicity repond sur PLUSIEURS adresses
+    # Modbus (1/2/3 vues sur chaque prise a OPTI-112) -> la detection le comptait 3 fois. Desormais une prise Felicity
     # compte les unites REELLEMENT lues (dedoublonnees par le lecteur Felicity), 1 si elle est muette ; la cle
     # esclaves de envoi.conf reste prioritaire (vraies unites en parallele sur une meme prise, ex. Katiana).
     fel = [tuple(UNITES_PRISE.get(c[1]) or ()) for c in CONVERTISSEURS if c[2] == "FELICITY"]
-    echo = len(fel) >= 2 and len(set(fel)) == 1 and len(fel[0]) > 1     # v1.7j : Saaba, 3 prises voient 1/2/3
+    echo = len(fel) >= 2 and len(set(fel)) == 1 and len(fel[0]) > 1     # v1.7j : OPTI-112, 3 prises voient 1/2/3
 
     def unit(c):
         if c[2] != "FELICITY":
@@ -1494,7 +1650,8 @@ def guerir(rec, etat):
     return evs
 
 
-RESEAU_PERDU_H, RESEAU_REDEMARRAGE_ECART_H = 6, 12
+RESEAU_PERDU_H, RESEAU_REDEMARRAGE_ECART_H = 2, 6   # v1.8d : 6/12 -> 2/6 h (OPTI-098 muet 19 h le 30/11, revenu apres 2 redemarrages manuels)
+WIFI_RELANCE_S = 1800                                  # v1.8d : direct en echec depuis 30 min -> Wi-Fi relance (toutes les 30 min)
 
 
 def surveiller_reseau(rec, etat):
@@ -1507,6 +1664,18 @@ def surveiller_reseau(rec, etat):
         etat.pop("reseau_ko_up", None)
         return
     etat.setdefault("reseau_ko_up", up)
+    if up - etat["reseau_ko_up"] >= WIFI_RELANCE_S and up - (etat.get("wifi_relance_up") or -1e9) >= WIFI_RELANCE_S:
+        etat["wifi_relance_up"] = up                  # v1.8d : etape douce avant le redemarrage
+        try:
+            info = subprocess.run(["iw", "dev", "wlan0", "info"], capture_output=True, text=True, timeout=5).stdout
+            if "type managed" in info:                # jamais pendant le Wi-Fi de configuration / consultation
+                subprocess.run(["wpa_cli", "-i", "wlan0", "reassociate"], capture_output=True, timeout=10)
+                time.sleep(2)
+                subprocess.run(["networkctl", "reconfigure", "wlan0"], capture_output=True, timeout=20)
+                ecrire_evenements([{"type": "wifi_relance", "depuis_min": round((up - etat["reseau_ko_up"]) / 60),
+                                    "direct": d}], rec, etat)
+        except Exception:
+            pass
     if up - etat["reseau_ko_up"] < RESEAU_PERDU_H * 3600:
         return
     p = p_data("redemarrage_reseau.json")
@@ -1560,7 +1729,7 @@ STANDARD_V = "s2"                  # s2 (30/11) : commande « opti-wifi preparer
 def standard_boitier():
     """v1.8 : met le boitier aux reglages standard OPTI-MIST SOLUTIONS, une fois par version (DATA/standard.json).
     Idempotent, jamais bloquant ; seulement des fichiers de reglage (aucun secret, aucun jeton) :
-      - delai de lecture 900 s (opti-mpp.service.d/delai.conf) : 3 convertisseurs a la detection (Saaba, 4 min 10) ;
+      - delai de lecture 900 s (opti-mpp.service.d/delai.conf) : 3 convertisseurs a la detection (OPTI-112, 4 min 10) ;
       - tunnel en HTTP/2 si un tunnel est installe (le QUIC est bloque par certaines box 4G, M 29/11) ;
       - Wi-Fi sans economie d'energie (service opti-wifi-ps) ;
       - maj_auto.py devient lui-meme une mise a jour approuvable (section ajoutee a /etc/opti-maj/maj.conf)."""
@@ -1697,6 +1866,11 @@ def cycle(t0, force=False, envoyer=True):
             wifi = wifi_alentour()
         except Exception as e:
             wifi = {"erreur": type(e).__name__}
+        try:                                              # v1.8d : autodiagnostic (jamais bloquant)
+            installer_commandes()
+            s["autodiag"] = autodiagnostic(rec, s, wifi)
+        except Exception as e:
+            s["autodiag_erreur"] = type(e).__name__
         try:                                              # v1.7d : diagnostic des prises si un convertisseur manque
             v = rec.get("valeurs") or {}
             manque = (v.get("convertisseurs_lus") is not None and v.get("convertisseurs_attendus") is not None
@@ -1812,7 +1986,7 @@ def main():
         assert depuis_qpigs is not None and fc.ecrire_json and fc.recaler and cycle
         print("test", VERSION, "OK")
         return
-    if not any(a in sys.argv for a in ("--show", "--evenements", "--sante")):
+    if not any(a in sys.argv for a in ("--show", "--evenements", "--sante", "--autodiag", "--wifi")):
         garde = verrou()                          # v1.7b : aucune detection hors du verrou
         regler()
     if "--detecter" in sys.argv:                 # v1.4 : pour le technicien / l'atelier
@@ -1847,6 +2021,21 @@ def main():
             print("%5s %s%s %-22s %s" % (e.get("id"), e.get("t"), "" if e.get("hv", 1) else " (heure non verifiee)",
                   e.get("type"), " ".join("%s=%s" % (k, x) for k, x in e.items()
                                             if k not in ("id", "t", "hv", "type", "boot", "site", "up"))))
+        return
+    if "--autodiag" in sys.argv:                 # v1.8d : opti111 autodiag (sans envoi)
+        r = json.load(open(os.path.join(fc.RUN, "dernier.json"))) if os.path.exists(os.path.join(fc.RUN, "dernier.json")) else {}
+        ad = (r.get("sante") or {}).get("autodiag") or autodiagnostic(r, sante(time.time()), fc.lire_json(p_data("wifi_alentour.json"), {}) or {})
+        for p_, n_, t_ in ad:
+            print("%s %-15s %s" % (["OK ", "ATT", "DEF"][n_], p_, t_))
+        return
+    if "--wifi" in sys.argv:                     # v1.8d : Wi-Fi alentour, du plus fort au plus faible
+        m = fc.lire_json(p_data("wifi_alentour.json"), {}) or {}
+        cn = m.get("connus") or wifi_connus()
+        print("Scan du %s ; * = Wi-Fi utilise, v = connu du boitier" % time.strftime("%d/%m %H:%M", time.localtime(m.get("t") or 0)))
+        for n_, d_ in sorted((m.get("vus") or {}).items(), key=lambda x: -(x[1].get("moy") if x[1].get("moy") is not None else -999)):
+            print("%s%s %-28s %5s dBm (moy %5s)  canal %-3s %-6s vu %s fois" % (
+                "*" if n_ == m.get("actuel") else " ", "v" if n_ in cn else " ", n_[:28],
+                d_.get("dbm") if d_.get("dbm") is not None else "--", d_.get("moy"), d_.get("canal"), d_.get("secu"), d_.get("n")))
         return
     if "--sante" in sys.argv:                    # v1.7
         for k, x in sante(time.time()).items():

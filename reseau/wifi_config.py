@@ -2,6 +2,22 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Wi-Fi de configuration du boitier - v1.0a du 20/11/2026 (GO S.S. 20/11)
+v1.0o (01/12, essai reel 14h12 au bureau, etape B) : la bascule ne partait pas sur un partage de telephone SANS donnees
+  mobiles : le test d'internet (simple ouverture TCP vers 1.1.1.1:443 / 8.8.8.8:53) repondait « oui » quand meme.
+  Correctif : internet = poignee de main HTTPS verifiee avec 1.1.1.1 OU reponse exacte 204 de generate_204.
+v1.0n bis (01/12, essai reel 11h00 au domicile) : POSE - le boitier se declarait « CONNECTE » au Wi-Fi choisi alors
+  qu'il etait revenu sur un ANCIEN Wi-Fi plus fort (adresse 192.168.0.200 du domicile pour un partage de telephone).
+  Correctif : le Wi-Fi choisi est SELECTIONNE seul pendant l'essai, et la reussite exige que le boitier soit bien sur
+  ce Wi-Fi (nom verifie) avec une adresse ; les autres Wi-Fi sont reactives ensuite. Duree de pose comptee depuis
+  l'ouverture du Wi-Fi de configuration quand le boitier etait deja demarre depuis plus de 30 min.
+v1.0n (01/12, GO S.S. 10h24) : PREFERER LE MEILLEUR WI-FI CONNU. Internet present, un autre Wi-Fi CONNU recu au moins
+  15 dB plus fort que l'actuel (moyenne du scan « Wi-Fi alentour » du lecteur) sur 3 scans de suite -> essai 60 s ;
+  internet par le nouveau = garde, sinon retour immediat a l'ancien. Un essai par heure au plus. Evenements
+  (preference, bascule) dans /var/lib/opti-mist/wifi_evenements.json, repris par l'autodiagnostic du lecteur 1.8d.
+v1.0m (01/12, GO S.S. 00h28, gel leve ; audit : 098 muet 9 h, 108 trous de 56 min) : BASCULE ENTRE WI-FI CONNUS.
+  Connecte mais sans internet depuis 10 min et un autre Wi-Fi connu visible -> essai de celui-ci (le plus fort d'abord,
+  60 s) ; internet revenu = garde ; sinon retour a l'etat d'avant (tous les Wi-Fi reactives). Un essai au plus toutes les
+  15 min. Aucun mot de passe touche : seulement les Wi-Fi deja enregistres (wpa_cli select/enable). Journal.
 v1.0l (30/11, GO S.S. 10h23) : CODE TECHNICIEN COMMUN, change a distance : empreinte renforcee (PBKDF2, format p2$...),
   10 caracteres minimum ; le tableau de bord peut envoyer la nouvelle empreinte avec la consigne (jamais le code) ;
   l'ancienne empreinte reste acceptee jusqu'au remplacement.
@@ -117,7 +133,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "wifi_config 1.0l"
+VERSION = "wifi_config 1.0o"
 IFACE = "wlan0"
 AP_IP = "10.42.0.1"
 CONF = "/etc/opti061"
@@ -508,7 +524,8 @@ def rapport_pose(ssid):
             "premiere_visite": reel("premiere_visite"), "validation": reel("validation"), "connecte": reel("connecte"),
             "s_demarrage_ap": ecart("demarrage", "ap_ouvert"), "s_ap_page": ecart("ap_ouvert", "premiere_visite"),
             "s_page_validation": ecart("premiere_visite", "validation"), "s_validation_connecte": ecart("validation", "connecte"),
-            "s_total": ecart("demarrage", "connecte"), "essais_rates": max(POSE["essais"] - 1, 0),
+            "s_total": ecart("ap_ouvert" if (POSE.get("ap_ouvert") or 0) > 1800 else "demarrage", "connecte"),   # v1.0n bis
+            "essais_rates": max(POSE["essais"] - 1, 0),
             "wifi": ssid[:32], "signal_dbm": int(sig) if sig and sig > -999 else None,
             "convertisseurs": [c[0] for c in conv][:8], "prises": nprises}
 
@@ -554,8 +571,150 @@ def info_en_cours():
     return info_en_cours_session() or sh(["systemctl", "is-active", "--quiet", "opti-wifi.service"])[0] == 0
 
 
+BASCULE_APRES_S = 10 * 60      # v1.0m
+BASCULE_ENTRE_S = 15 * 60
+BASCULE_ESSAI_S = 60
+
+
+def wpa(*a, timeout=15):
+    return sh(["wpa_cli", "-i", IFACE] + list(a), timeout=timeout)
+
+
+def ssid_actuel():
+    code, out = sh(["iw", "dev", IFACE, "link"])
+    for l in (out or "").splitlines():
+        if l.strip().startswith("SSID:"):
+            return decoder_ssid(l.strip()[5:].strip())
+    return ""
+
+
+def reseaux_wpa():
+    """v1.0m : {ssid: id} des Wi-Fi enregistres dans wpa_supplicant (aucun mot de passe lu)."""
+    code, out = wpa("list_networks")
+    res = {}
+    for l in (out or "").splitlines()[1:]:
+        c = l.split("\t")
+        if len(c) >= 2 and c[0].isdigit():
+            res[decoder_ssid(c[1])] = c[0]
+    return res
+
+
+WIFI_EVTS = "/var/lib/opti-mist/wifi_evenements.json"   # v1.0n
+PREF_ETAT = "/var/lib/opti-mist/wifi_preference.json"
+ALENTOUR = "/var/lib/opti061/wifi_alentour.json"          # ecrit par le lecteur (mpp 1.8b et suivants)
+PREF_ECART_DB = 15
+PREF_SCANS = 3
+PREF_ENTRE_S = 3600
+
+
+def noter_evenement(type_, de, vers, ok):
+    """v1.0n : garde les 20 derniers evenements Wi-Fi (aucun mot de passe)."""
+    try:
+        ev = json.load(open(WIFI_EVTS))
+        ev = ev if isinstance(ev, list) else []
+    except (OSError, ValueError):
+        ev = []
+    ev.append({"t": round(time.time()), "type": type_, "de": de, "vers": vers, "ok": bool(ok)})
+    try:
+        os.makedirs(os.path.dirname(WIFI_EVTS), exist_ok=True)
+        json.dump(ev[-20:], open(WIFI_EVTS, "w"))
+    except OSError:
+        pass
+
+
+def preferer_meilleur():
+    """v1.0n : internet present ; bascule vers un Wi-Fi connu nettement meilleur (voir en-tete). Retourne un texte."""
+    try:
+        a = json.load(open(ALENTOUR))
+    except (OSError, ValueError):
+        return "pas de scan"
+    actuel = ssid_actuel().strip()
+    ids = {k.strip(): v for k, v in reseaux_wpa().items()}
+    vus = a.get("vus") or {}
+    if not actuel or actuel not in ids or len(ids) < 2 or actuel not in vus:
+        return "rien a comparer"
+    moy = lambda n: vus[n].get("moy") if vus[n].get("moy") is not None else -999
+    cands = [n for n in vus if n in ids and n != actuel and vus[n].get("dbm") is not None
+             and moy(n) >= moy(actuel) + PREF_ECART_DB]
+    try:
+        e = json.load(open(PREF_ETAT))
+    except (OSError, ValueError):
+        e = {}
+    if not cands:
+        if e.get("compte"):
+            e.update(compte=0, cible="")
+            json.dump(e, open(PREF_ETAT, "w"))
+        return "actuel le meilleur"
+    cible = max(cands, key=moy)
+    if a.get("t") != e.get("t_scan"):
+        e["compte"] = (e.get("compte", 0) + 1) if e.get("cible") == cible else 1
+        e["cible"], e["t_scan"] = cible, a.get("t")
+    os.makedirs(os.path.dirname(PREF_ETAT), exist_ok=True)
+    json.dump(e, open(PREF_ETAT, "w"))
+    if e["compte"] < PREF_SCANS or time.time() - e.get("dernier_essai", 0) < PREF_ENTRE_S:
+        return "%s meilleur (%d/%d scans)" % (cible, e["compte"], PREF_SCANS)
+    e["dernier_essai"] = time.time()
+    json.dump(e, open(PREF_ETAT, "w"))
+    log("preference : « %s » (%d dBm) -> essai de « %s » (%d dBm)" % (actuel, moy(actuel), cible, moy(cible)))
+    wpa("select_network", ids[cible])
+    fin, ok = time.time() + BASCULE_ESSAI_S, False
+    while time.time() < fin:
+        time.sleep(5)
+        if ssid_actuel() == cible and a_internet():
+            ok = True
+            break
+    if not ok:
+        wpa("select_network", ids[actuel])           # retour immediat a l'ancien
+        fin = time.time() + 30
+        while time.time() < fin and not a_internet():
+            time.sleep(5)
+    wpa("enable_network", "all")
+    noter_evenement("preference", actuel, cible, ok)
+    log("preference : %s" % ("GARDE « %s »" % cible if ok else "echec, retour a « %s »" % actuel))
+    return "essai " + ("reussi" if ok else "rate")
+
+
+def basculer_wifi(m, maint):
+    """v1.0m : connecte a un Wi-Fi sans internet depuis 10 min -> essaie un autre Wi-Fi CONNU visible. Retourne True si
+    internet est revenu. Prudent : un essai par periode de 15 min ; retour a l'etat d'avant en cas d'echec."""
+    if maint - m.get("depuis", maint) < BASCULE_APRES_S or maint < m.get("bascule_prochaine", 0):
+        return False
+    m["bascule_prochaine"] = maint + BASCULE_ENTRE_S
+    json.dump(m, open(MARQUE_SANS_NET, "w"))
+    actuel = ssid_actuel()
+    ids = reseaux_wpa()
+    if len(ids) < 2:
+        return False
+    autres = [(n, sig) for n, sig in scanner() if n in ids and n != actuel]
+    if not autres:
+        log("bascule : aucun autre Wi-Fi connu visible (actuel « %s »)" % (actuel or "aucun"))
+        return False
+    for nom, sig in autres[:2]:
+        log("bascule : « %s » sans internet depuis %d min -> essai de « %s » (%s dBm)" % (
+            actuel or "aucun", (maint - m.get("depuis", maint)) // 60, nom, int(sig)))
+        wpa("select_network", ids[nom])
+        fin = time.time() + BASCULE_ESSAI_S
+        ok = False
+        while time.time() < fin:
+            time.sleep(5)
+            if IFACE in adresses() and a_internet():
+                ok = True
+                break
+        wpa("enable_network", "all")                 # les autres Wi-Fi restent enregistres et utilisables
+        if ok:
+            log("BASCULE REUSSIE : internet par « %s »" % nom)
+            noter_evenement("bascule", actuel, nom, True)
+            return True
+        log("bascule : « %s » sans internet non plus" % nom)
+    wpa("reassociate")
+    noter_evenement("bascule", actuel, ",".join(n for n, _ in autres[:2]), False)
+    log("bascule : retour a l'etat d'avant (tous les Wi-Fi actives)")
+    return False
+
+
 def veille_internet():
-    """v1.0g : boitier installe, internet absent depuis 30 min -> Wi-Fi de consultation 10 min (unite separee)."""
+    """v1.0g : boitier installe, internet absent depuis 30 min -> Wi-Fi de consultation 10 min (unite separee).
+    v1.0m : avant, apres 10 min, essai des autres Wi-Fi connus visibles (basculer_wifi)."""
     if not connus_tous() or os.path.exists(DESACTIVE) or info_en_cours():
         return
     if a_internet():
@@ -572,6 +731,17 @@ def veille_internet():
         json.dump({"depuis": maint, "prochain": maint + SANS_INTERNET_S}, open(MARQUE_SANS_NET, "w"))
         log("internet absent : consultation dans %d min si rien ne change" % (SANS_INTERNET_S // 60))
         return
+    try:
+        if basculer_wifi(m, maint):                   # v1.0m
+            if os.path.exists(MARQUE_SANS_NET):
+                os.remove(MARQUE_SANS_NET)
+            return
+    except Exception as e:
+        log("bascule : erreur %s" % type(e).__name__)
+        try:
+            wpa("enable_network", "all")
+        except Exception:
+            pass
     if maint < m.get("prochain", 0):
         return
     long_ = maint - m.get("depuis", maint) >= LONG_S          # v1.0h : credit epuise ?
@@ -594,6 +764,15 @@ def commande():
         veille_internet()                               # v1.0g
     except Exception as e:
         log("veille internet : erreur %s" % type(e).__name__)
+    try:                                                # v1.0n : seulement avec internet, jamais en pose ni en consultation
+        if connus_tous() and not os.path.exists(DESACTIVE) and not info_en_cours() and a_internet():
+            preferer_meilleur()
+    except Exception as e:
+        log("preference : erreur %s" % type(e).__name__)
+        try:
+            wpa("enable_network", "all")
+        except Exception:
+            pass
     if not adresses():
         return
     cfg = lire_envoi()
@@ -676,7 +855,7 @@ def page_principale():
                      for c in conv) or "<tr><td colspan=2>Aucun convertisseur reconnu pour l'instant.</td></tr>"
     msg = '<div class="msg">%s</div>' % html.escape(ETAT["message"]) if ETAT["message"] else ""
     if MODE["m"] == "info":                                      # v1.0g : consultation d'abord, Wi-Fi ensuite
-        msg = section_info() + msg + "<p><b>Reserve au technicien</b> : changer le Wi-Fi du boitier</p>"
+        msg = section_info() + section_wifi() + msg + "<p><b>Reserve au technicien</b> : changer le Wi-Fi du boitier</p>"
     return ("<!doctype html><html lang=fr><head><meta charset=utf-8>"
             "<meta name=viewport content='width=device-width,initial-scale=1'><title>%s</title><style>%s</style>"
             "</head><body><header>OPTI-MIST <b>SOLUTIONS</b><br><small style='color:#cfd8e6'>Boitier %s - "
@@ -802,6 +981,32 @@ def section_info():
         lignes or "<tr><td colspan=5>Aucun releve garde pour l'instant.</td></tr>")
 
 
+def section_wifi():
+    """v1.0n : Wi-Fi alentour (dernier scan du lecteur, sans internet), lisible sur un telephone connecte au Wi-Fi
+    de consultation du boitier : nom, signal moyen, canal ; * = utilise, v = connu du boitier. Aucun mot de passe."""
+    try:
+        a = json.load(open(ALENTOUR))
+    except (OSError, ValueError):
+        return ""
+    vus = a.get("vus") or {}
+    if not vus:
+        return ""
+    cn = a.get("connus") or []
+    moy = lambda d: d.get("moy") if d.get("moy") is not None else -999
+    def barre(x):
+        p_ = max(0, min(100, int((x + 95) * 100 / 60)))
+        c = "#2e7d32" if x > -67 else "#9e9d24" if x > -75 else "#ef6c00" if x > -80 else "#c62828"
+        return ("<span style='display:inline-block;width:50px;height:7px;background:#ddd;vertical-align:middle'>"
+                "<span style='display:block;width:%d%%;height:7px;background:%s'></span></span>") % (p_, c)
+    lignes = "".join("<tr><td>%s%s %s</td><td>%s %d dBm</td><td>%s</td></tr>" % (
+        "&#9733;" if n == a.get("actuel") else "", "&#10003;" if n in cn else "", html.escape(n[:28]),
+        barre(moy(d)), moy(d), html.escape(str(d.get("canal") or "-"))) for n, d in
+        sorted(vus.items(), key=lambda kv: -moy(kv[1]))[:15])
+    return ("<div class=carte><details><summary><b>Wi-Fi alentour</b> <small>(technicien, scan du %s)</small></summary>"
+            "<table>%s</table><small>&#9733; utilise &middot; &#10003; connu du boitier &middot; moyenne des scans."
+            "</small></details></div>") % (time.strftime("%d/%m %H:%M", time.localtime(a.get("t") or 0)), lignes)
+
+
 def champ_code():
     if MODE["m"] != "info":
         return ""
@@ -881,7 +1086,40 @@ class Page(BaseHTTPRequestHandler):
         ETAT["demande"] = (ssid, mdp)
 
 
+def internet_detail():
+    """v1.0o : preuve d'internet qui ne peut pas etre imitee par le Wi-Fi local (partage de telephone sans donnees :
+    la simple ouverture TCP vers 1.1.1.1 / 8.8.8.8 repondait quand meme). Deux preuves independantes :
+    - tls : poignee de main HTTPS verifiee (certificat valide) avec 1.1.1.1 ;
+    - http204 : http://connectivitycheck.gstatic.com/generate_204 doit repondre exactement 204 sans contenu
+      (ne depend pas de l'horloge du boitier)."""
+    import ssl
+    import http.client
+    r = {"tls": False, "http204": False}
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection(("1.1.1.1", 443), timeout=5) as so:
+            with ctx.wrap_socket(so, server_hostname="1.1.1.1"):
+                r["tls"] = True
+    except Exception:
+        pass
+    try:
+        c = http.client.HTTPConnection("connectivitycheck.gstatic.com", 80, timeout=5)
+        c.request("GET", "/generate_204", headers={"User-Agent": "opti-mist"})
+        rep = c.getresponse()
+        r["http204"] = rep.status == 204 and not rep.read(64)
+        c.close()
+    except Exception:
+        pass
+    return r
+
+
 def a_internet():
+    d = internet_detail()
+    return d["tls"] or d["http204"]
+
+
+def a_internet_ancien():
+    """v1.0n, gardee pour comparaison au banc seulement."""
     for hote in (("1.1.1.1", 443), ("8.8.8.8", 53)):
         try:
             socket.create_connection(hote, timeout=5).close()
@@ -949,21 +1187,29 @@ def essayer(ap, ssid, mdp):
     ap.fermer()
     t0 = time.time()
     fin = t0 + ESSAI_S
+    choisi = False
     while time.time() < fin:
         time.sleep(3)
-        if IFACE in adresses():
+        if not choisi:                              # v1.0n bis : le Wi-Fi choisi seul, pas un ancien plus fort
+            ids = {k.strip(): v for k, v in reseaux_wpa().items()}
+            if ssid.strip() in ids:
+                wpa("select_network", ids[ssid.strip()])
+                choisi = True
+            continue
+        if IFACE in adresses() and ssid_actuel().strip() == ssid.strip():
             duree = int(time.time() - t0)
             time.sleep(3)
             log("CONNECTE au Wi-Fi « %s » (%s) en %d s ; internet : %s" % (ssid, adresses().get(IFACE), duree,
                                                                         "oui" if a_internet() else "non"))
             POSE["connecte"] = depuis_demarrage() - 3    # v1.0e ; v1.0i
+            wpa("enable_network", "all")                 # v1.0n bis : les autres Wi-Fi restent utilisables
             fin_essai()                                  # v1.0i : le nouveau Wi-Fi est valide
             try:
                 finir_pose(ssid)
             except Exception as e:                       # le rapport ne doit jamais empecher la connexion
                 log("rapport de pose : erreur %s" % type(e).__name__)
             return True
-    log("ECHEC de connexion au Wi-Fi « %s » (mot de passe ? signal ?)" % ssid)
+    log("ECHEC de connexion au Wi-Fi « %s » (mot de passe ? signal ? bande 2,4 GHz ? WPA2 ?)" % ssid)
     ecrire_clients(anciens)                    # on ne garde pas un Wi-Fi qui ne marche pas
     fin_essai()
     return False
