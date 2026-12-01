@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Lecteur universel : MPP / Voltronic (PI30), SRNE et Felicity (Modbus) - v1.7 du 27/11/2026
+v1.8c (01/12/2026, GO S.S. 00h28, audit 48 h : Saaba 7,5 releves/h au lieu de 12) : une prise Felicity qui repond sur
+  plusieurs adresses avec un bloc IDENTIQUE (empreinte des registres 0x1108-0x1116) est un ECHO d'un seul appareil :
+  une seule adresse est lue. Verifie une fois par detection (cle echo_v) ; vraies unites en parallele (blocs
+  differents) gardees toutes ; esclaves de envoi.conf toujours prioritaire. Lecture seule.
 v1.8b (30/11/2026, GO S.S. 16h45) : LECTURE SEULE inchangee pour les convertisseurs.
   - Wi-Fi alentour : toutes les 15 min, nom, signal, canal, securite de chaque Wi-Fi visible (jamais de mot de passe),
     moyenne et nombre de fois vu, gardes 7 jours (DATA/wifi_alentour.json) et envoyes avec le diagnostic.
@@ -170,7 +174,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8b"
+VERSION = "mpp 1.8c"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -363,6 +367,28 @@ def identites():
         return {}
 
 
+def reduire_echo(unites, conv):
+    """v1.8c : sur chaque prise Felicity a plusieurs adresses (hors esclaves de envoi.conf), lit le bloc 0x1108 a chaque
+    adresse ; si tous les blocs lus sont identiques, c'est un echo -> la premiere adresse seulement. Prudent : en cas de
+    doute (une adresse muette, un bloc different, une erreur) rien ne change."""
+    if ESCLAVES_CONF:
+        return unites, []
+    note = []
+    for nom, port, marque in conv:
+        u = unites.get(port) or []
+        if marque != "FELICITY" or len(u) < 2:
+            continue
+        try:
+            r = identite_adresses(port)
+        except Exception:
+            continue
+        emps = [x[1]["emp"] for x in r if isinstance(x[0], int) and isinstance(x[1], dict) and x[0] in u]
+        if len(emps) == len([a for a in u if a in (1, 2, 3)]) and len(emps) >= 2 and len(set(emps)) == 1:
+            unites[port] = [u[0]]
+            note.append("%s:echo->%d" % (nom, u[0]))
+    return unites, note
+
+
 def detecter(forcer=False):
     """v1.4 : detection gardee dans DATA/detection.json ; refaite si les prises changent.
     v1.5 : noms attaches au numero de serie (DATA/identites.json), stables quel que soit le port."""
@@ -373,9 +399,17 @@ def detecter(forcer=False):
         try:
             d = json.load(open(p))
             if d.get("prises") == liste and "cles" in d and "unites" in d and d.get("convertisseurs"):   # v1.7b
+                conv = [tuple(c) for c in d["convertisseurs"]]
+                if not d.get("echo_v"):                  # v1.8c : verification d'echo une fois par detection
+                    d["unites"], d["echo_note"] = reduire_echo(d["unites"], conv)
+                    d["echo_v"] = 1
+                    try:
+                        fc.ecrire_json(p, d)
+                    except OSError:
+                        pass
                 CLES = d["cles"]
                 UNITES_PRISE = d["unites"]
-                return [tuple(c) for c in d["convertisseurs"]]
+                return conv
         except (OSError, ValueError, KeyError):
             pass
     ids = identites()
@@ -419,8 +453,9 @@ def detecter(forcer=False):
     conv.sort(key=lambda c: c[0])
     os.makedirs(fc.DATA, exist_ok=True)
     fc.ecrire_json(os.path.join(fc.DATA, "identites.json"), ids)            # v1.7 : ecritures protegees
+    unites, note = reduire_echo(unites, conv)                               # v1.8c
     fc.ecrire_json(p, {"horodatage": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "prises": liste,
-                       "convertisseurs": conv, "cles": cles, "unites": unites})
+                       "convertisseurs": conv, "cles": cles, "unites": unites, "echo_v": 1, "echo_note": note})
     CLES, UNITES_PRISE = cles, unites
     return conv
 
