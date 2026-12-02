@@ -82,6 +82,10 @@ v1.7b (27/11 01h, checking etendu : relecture contradictoire independante + veil
   - aucune detection hors du verrou ; --sante, --show, --evenements ne touchent pas aux cables ;
   - --test joue 3 cycles complets dans un dossier temporaire (une mise a jour cassee est refusee et retiree) ;
   - temperature du boitier : 75 C a la montee, 70 C a la descente ; 6 h sans internet -> redemarrage (1 fois / 12 h).
+v1.8e (02/12 19h, GO S.S., banc 098, SRNE ASP4880S180-H 8 kVA) : TENSIONS AC DU MODELE ASP. Sonde 18h41
+  (M = ecran) : 0x0213 et 0x0216 = 0 ; reseau en 0x022B (231,3 V / ecran 232), sortie en 0x022D (233,7 V / ecran 234).
+  Si sortie 0x0216 = 0, sortie L2 0x022C < 100 V et 0x022D > 100 V : sortie = 0x022D, reseau = 0x022B, carte_srne = ASP.
+  Triphase et HYP inchanges (rejeu vert). Lecture seule, aucun registre ecrit.
 v1.6b (26/11 21h, banc, SRNE HYP4860S100-H 6,2 kVA) : ADRESSE MODBUS DU SRNE. Ce SRNE etait regle sur l'adresse 2
   (ecran « Id: 2 », M) ; la detection ne l'essayait qu'a l'adresse 1 -> non reconnu (M 20h56). Desormais, a la
   detection, adresses 1 a 9 essayees une par une (Felicity 0x1100 puis SRNE 0x0100, lecture seule fonction 03) ;
@@ -181,7 +185,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8d"
+VERSION = "mpp 1.8e"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -578,6 +582,14 @@ def srne_valeurs(blocs):
         bas, haut = reg(a), reg(a + 1)
         if bas is not None and haut is not None:
             val[nom] = round((haut * 65536 + bas) / 10, 1)          # mot bas d'abord (M, 24/11)
+    # v1.8e : SRNE ASP monophase (banc, M 02/12) : tensions AC aux adresses de phase 3, phase 1 vide.
+    # Reconnu par : sortie 0x0216 = 0, sortie L2 0x022C < 100 V et sortie 0x022D > 100 V. Reseau = 0x022B (0 si coupe).
+    if not val.get("sortie_tension_v") and (tri.get("sortie_l2_tension_v") or 0) < 100 \
+            and (tri.get("sortie_l3_tension_v") or 0) > 100:
+        val["sortie_tension_v"] = tri["sortie_l3_tension_v"]
+        if not val.get("reseau_tension_v") and tri.get("reseau_l3_tension_v") is not None:
+            val["reseau_tension_v"] = tri["reseau_l3_tension_v"]
+        val["carte_srne"] = "ASP"
     if (tri.get("sortie_l2_tension_v") or 0) > 100:                 # triphase reel (garde-fou)
         val.update(tri)
         val["triphase"] = 1
