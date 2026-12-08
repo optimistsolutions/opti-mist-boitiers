@@ -4,6 +4,19 @@
 OPTI-MIST SOLUTIONS - Collecte supervision site OPTI-087
 Lecture des onduleurs SMA (directement, ou par Modbus TCP du Data Manager) et envoi vers la plateforme.
 
+v2.0 (GO S.S. 08/12/2026 20h45) : ENTREES DC A et B SEPAREES, toujours en lecture seule (aucun parametre ecrit).
+  - Puissance DC lue par entree (A = canal 1, B = canal 2) au lieu de leur somme : ondN_dca_w, ondN_dcb_w
+    (ondN_dc_w = somme, garde pour les ecrans existants).
+  - Tension et courant DC de chaque entree (meme protocole Speedwire, meme session) : ondN_dca_v, ondN_dcb_v,
+    ondN_dca_a, ondN_dcb_a. Sert a savoir a distance quels strings arrivent sur quelle entree et a reperer un
+    string faible ou coupe (courant anormal) sans monter sur la toiture.
+  - Heures de fonctionnement et d'injection cumulees (ondN_h_op, ondN_h_inj) et temperature interne (ondN_temp_c),
+    si l'onduleur les fournit (S) : absentes = simplement non envoyees, jamais inventees.
+  - Courants AC par phase (deja demandes, desormais decodes) : ondN_ia, ondN_ib, ondN_ic (desequilibre des phases).
+  - Isolement / courant de fuite et puissance reactive / facteur de puissance : adresses SMA a CONFIRMER sur site (S).
+    Valeurs envoyees BRUTES sous leur adresse (ondN_r4676, _r4677 isolement ; ondN_r463F, _r4640, _r4641 reactif)
+    et affichees par « opti087 sonde » pour comparaison avec Sunny Explorer ; elles ne seront nommees et analysees
+    qu'apres cette verification (jamais d'etiquette supposee sur une mesure).
 v1.9 (GO S.S. 22/11/2026 12h58) : EVENEMENTS 24 H et NUIT, toujours en lecture seule.
   - Le DIRECT porte, par onduleur, le dernier evenement des 24 dernieres heures (ondN_evt24 = code, ondN_evt24_hhmm =
     heure HHMM du site, ondN_evt24_nb = nombre sur 24 h). La plateforme les garde jusqu'a leur prise en compte
@@ -70,7 +83,7 @@ import sys
 import urllib.request
 
 CONF_PATH = "/etc/opti087/opti087.conf"
-VERSION = "1.9 (22/11/2026)"
+VERSION = "2.0 (08/12/2026)"
 
 # ---------------------------------------------------------------------------
 # Registres SMA (profil SMA standard). A VALIDER SUR SITE avec --scan
@@ -336,6 +349,10 @@ def envoyer_direct(cfg, rec):
                 v[n + "_dc_w"] = o["dc_puissance_w"]
             if o.get("relais") is not None:
                 v[n + "_relais"] = o["relais"]
+            for cle in ("dca_w", "dcb_w", "dca_v", "dcb_v", "dca_a", "dcb_a", "temp_c", "h_op", "h_inj", "ia", "ib", "ic",
+                        "r4676", "r4677", "r463F", "r4640", "r4641"):   # v2.0
+                if o.get(cle) is not None:
+                    v[n + "_" + cle] = o[cle]
             if o.get("evt_nb") is not None:            # v1.8 : evenements des 60 dernieres minutes
                 v[n + "_evt_nb"] = o["evt_nb"]
             if o.get("evt") is not None:
@@ -376,6 +393,11 @@ REQUETES = [  # (commande, premier, dernier)
     (0x51800200, 0x00214800, 0x002148FF),   # etat
     (0x51800200, 0x00416400, 0x004164FF),   # v1.7 : relais reseau (51 ferme, 311 ouvert)
     (0x53800200, 0x00251E00, 0x00251EFF),   # puissance DC par entree
+    (0x53800200, 0x00451F00, 0x004521FF),   # v2.0 : tension et courant DC par entree
+    (0x54000200, 0x00462E00, 0x00462FFF),   # v2.0 : heures de fonctionnement et d'injection
+    (0x52000200, 0x00237700, 0x002377FF),   # v2.0 : temperature interne (S : selon modele)
+    (0x51000200, 0x00467600, 0x004677FF),   # v2.0 : isolement / courant de fuite (S, valeurs brutes)
+    (0x51000200, 0x00463F00, 0x004641FF),   # v2.0 : puissance reactive / apparente / facteur de puissance (S, brutes)
     (0x51000200, 0x00464800, 0x004655FF),   # tensions L1-L3 (et courants)
     (0x51000200, 0x00465700, 0x004657FF),   # frequence
 ]
@@ -489,6 +511,10 @@ def lire_onduleur_sw(cfg, ip, evt_depuis=None):
                         out["energie_totale_wh"] = v
                     elif lri == 0x00262200:
                         out["energie_jour_wh"] = v
+                    elif lri == 0x00462E00 and v is not None:      # v2.0 : secondes -> heures
+                        out["h_op"] = round(v / 3600, 1)
+                    elif lri == 0x00462F00 and v is not None:
+                        out["h_inj"] = round(v / 3600, 1)
                 elif cmd == 0x51800200:
                     for k in range(8, 40, 4):
                         att = struct.unpack_from("<I", rep, pos + k)[0]
@@ -505,10 +531,22 @@ def lire_onduleur_sw(cfg, ip, evt_depuis=None):
                     elif lri == 0x00251E00 and v is not None:
                         dc += v
                         vu_dc = True
+                        if cls in (1, 2):                              # v2.0 : entree A (1) ou B (2)
+                            out["dc%s_w" % "ab"[cls - 1]] = v
+                    elif lri == 0x00451F00 and v is not None and cls in (1, 2):
+                        out["dc%s_v" % "ab"[cls - 1]] = round(v / 100, 1)
+                    elif lri == 0x00452100 and v is not None and cls in (1, 2):
+                        out["dc%s_a" % "ab"[cls - 1]] = round(v / 1000, 2)
+                    elif lri == 0x00237700 and v is not None:
+                        out["temp_c"] = round(v / 100, 1)
                     elif lri in (0x00464800, 0x00464900, 0x00464A00) and v is not None:
                         out["tension_l%d_v" % ((lri >> 8) - 0x4647)] = v / 100
                     elif lri == 0x00465700 and v is not None:
                         out["frequence_hz"] = v / 100
+                    elif lri in (0x00465300, 0x00465400, 0x00465500) and v is not None:   # v2.0 : courants AC
+                        out["i%s" % "abc"[(lri >> 8) - 0x4653]] = round(v / 1000, 2)
+                    elif lri in (0x00467600, 0x00467700, 0x00463F00, 0x00464000, 0x00464100) and v is not None:
+                        out["r%04X" % (lri >> 8)] = v                                     # v2.0 : brut (S)
                 pos += taille
         if vu_dc:
             out["dc_puissance_w"] = dc
@@ -769,6 +807,20 @@ def mode_sonde(cfg):
               f(max([o[k] for k in ("tension_l1_v", "tension_l2_v", "tension_l3_v") if o.get(k) is not None] or [None]) if any(o.get(k) is not None for k in ("tension_l1_v", "tension_l2_v", "tension_l3_v")) else None),
               f(o.get("frequence_hz")), {51: "ferme", 311: "OUVERT"}.get(o.get("relais"), "-" if o.get("relais") is None else str(o.get("relais")))))
     print("Onduleurs lus : %d / %d" % (len(lus), len(cfg["series"]) or len(lus)))
+    print("\nv2.0 - entrees DC (A / B) :")   # lecture seule
+    print("%-4s %-11s %8s %8s %8s | %8s %8s %8s | %7s %9s" % ("N", "Serie", "A (W)", "A (V)", "A (A)", "B (W)", "B (V)", "B (A)", "T (C)", "Inj (h)"))
+    for n, sn in enumerate(cfg["series"] or sorted(lus), 1):
+        o = lus.get(sn) or {}
+        g = lambda k: "-" if o.get(k) is None else str(o.get(k))
+        print("%-4s %-11s %8s %8s %8s | %8s %8s %8s | %7s %9s" % ("N%d" % n, sn, g("dca_w"), g("dca_v"), g("dca_a"),
+              g("dcb_w"), g("dcb_v"), g("dcb_a"), g("temp_c"), g("h_inj")))
+    print("\nv2.0 - courants AC et valeurs BRUTES a comparer a Sunny Explorer (isolement, reactif) :")
+    print("%-4s %7s %7s %7s | %10s %10s | %10s %10s %10s" % ("N", "Ia", "Ib", "Ic", "r4676", "r4677", "r463F", "r4640", "r4641"))
+    for n, sn in enumerate(cfg["series"] or sorted(lus), 1):
+        o = lus.get(sn) or {}
+        g = lambda k: "-" if o.get(k) is None else str(o.get(k))
+        print("%-4s %7s %7s %7s | %10s %10s | %10s %10s %10s" % ("N%d" % n, g("ia"), g("ib"), g("ic"), g("r4676"), g("r4677"),
+              g("r463F"), g("r4640"), g("r4641")))
 
 
 # ---------------------------------------------------------------------------
