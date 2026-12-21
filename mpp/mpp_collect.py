@@ -82,6 +82,11 @@ v1.7b (27/11 01h, checking etendu : relecture contradictoire independante + veil
   - aucune detection hors du verrou ; --sante, --show, --evenements ne touchent pas aux cables ;
   - --test joue 3 cycles complets dans un dossier temporaire (une mise a jour cassee est refusee et retiree) ;
   - temperature du boitier : 75 C a la montee, 70 C a la descente ; 6 h sans internet -> redemarrage (1 fois / 12 h).
+v1.8f (21/12 21h, GO S.S. 21h07, OPTI-111 / OPTI-112) : TENSION RESEAU DES FELICITY TRIPHASES. Sur ces 2 sites le registre 0x1117
+  vaut 0 alors que les 3 ecrans affichent AC IN ~230 V (M S.S. 21/12) ; 061 et 108 le lisent bien. (1) Les registres bruts de chaque
+  convertisseur partent avec le diagnostic (sante.bruts, archives BRUTS_CONV) pour reperer le bon registre ; (2) reglages a distance
+  reseau_reg / reseau_hz_reg (hex 1100-115F, /10 V et /100 Hz) appliques a chaque Felicity, sans nouvelle mise a jour ; (3) reseau du site
+  = present si UNE phase le voit (la nuit, le chargeur deduit etait le convertisseur qui decharge le moins, choix arbitraire). Lecture seule.
 v1.8e (02/12 19h, GO S.S., banc 098, SRNE ASP4880S180-H 8 kVA) : TENSIONS AC DU MODELE ASP. Sonde 18h41
   (M = ecran) : 0x0213 et 0x0216 = 0 ; reseau en 0x022B (231,3 V / ecran 232), sortie en 0x022D (233,7 V / ecran 234).
   Si sortie 0x0216 = 0, sortie L2 0x022C < 100 V et 0x022D > 100 V : sortie = 0x022D, reseau = 0x022B, carte_srne = ASP.
@@ -139,7 +144,9 @@ v1.4 (20/11 19h30, GO S.S.) : DETECTION AUTOMATIQUE et ROLE CHARGEUR.
   chargeur = NOM (facultatif) : batterie (V, %) et reseau pris sur ce convertisseur. Sans la cle : chargeur DEDUIT = celui
   qui a le plus de solaire ou de courant de charge a ce releve. Alerte si un convertisseur declare non chargeur charge
   (> 1 A avec du solaire). Lecture seule partout (QPI/QPIGS..., fonctions Modbus 03).
-  Limite connue (M, banc 20/11) : Growatt SPF 6000 ES Plus par USB (ttyACM) ne repond ni en PI30 ni en Modbus : non reconnu.
+  Limite connue (M, banc 20/11) : Growatt SPF 6000 ES Plus non reconnu (ni PI30 ni Modbus) sur l'essai du 20/11.
+  Correction 20/12 (S.S.) : ce Growatt n'a PAS de port USB ; ports = PAR-IN, PAR-OUT, BMS, RS485. Lecture a reprendre par
+  RS485 (FTDI USB-RS232 + convertisseur RS232/RS485 UT-2201) : 0 reponse au banc du 18/12, alimentation 5 V et cablage a verifier.
 v1.3 (20/11 16h15, GO S.S.) : SRNE sur le meme boitier. Un convertisseur dont le NOM commence par « SRNE » est lu en
   Modbus RTU (9600 bauds, esclave 1, fonction 03 = lecture seule, fonctions de stockage/liaison de felicity_collect).
   Carte verifiee banc 20/11 16h08 (HESP4860S100-H, sonde) contre l'ecran 16h09-16h11 (M) :
@@ -185,7 +192,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8e"
+VERSION = "mpp 1.8f"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -661,6 +668,23 @@ def lire_batteries(txt):
     return out
 
 
+def registre_brut(brut, adr):
+    """v1.8f : valeur brute d'un registre (hex « 1117 ») dans les blocs gardes d'un Felicity ({bloc: [...]}, ou {esclave: {bloc: [...]}})."""
+    if not adr or not isinstance(brut, dict):
+        return None
+    try:
+        a = int(str(adr), 16)
+    except ValueError:
+        return None
+    b = brut
+    if b and all(isinstance(x, dict) for x in b.values()):
+        b = b[sorted(b)[0]]
+    bloc = b.get("%04X" % (a & 0xFFF0))
+    if not isinstance(bloc, list) or len(bloc) <= a - (a & 0xFFF0):
+        return None
+    return bloc[a - (a & 0xFFF0)]
+
+
 def appliquer_reglages(r):
     """v1.8b : reglages envoyes par le tableau de bord dans la reponse du direct. Seules les cles connues, valeurs
     verifiees ; ecrit seulement si ca change. Retourne un texte court pour le releve."""
@@ -673,6 +697,12 @@ def appliquer_reglages(r):
     bat = str(r.get("batteries") or "").strip().upper()
     if bat and lire_batteries(bat) is None:
         return "reglages=refuses(batteries)"
+    for k in ("reseau_reg", "reseau_hz_reg"):         # v1.8f : registre Felicity de la tension / frequence reseau (hex)
+        x = str(r.get(k) or "").strip().upper()
+        if x:
+            if not (len(x) == 4 and all(c in "0123456789ABCDEF" for c in x) and 0x1100 <= int(x, 16) <= 0x115F):
+                return "reglages=refuses(%s)" % k
+            neuf[k] = x
     ins = r.get("installes")                          # v1.8d : nombre installe (comparaison seulement)
     if ins not in (None, ""):
         try:
@@ -981,6 +1011,17 @@ def releve_plusieurs(rec, deja=False):
         else:
             par[nom] = {"statut": r["statut"]}
     ok = [c[0] for c in CONVERTISSEURS if statuts[c[0]] == "OK"]
+    try:                                          # v1.8f : registre reseau choisi a distance (Felicity triphases)
+        RR = reglages_distants()
+        for nom, port, marque in CONVERTISSEURS:
+            if marque != "FELICITY" or nom not in ok or not bruts.get(nom):
+                continue
+            for k, cle, div in (("reseau_reg", "reseau_tension_v", 10.0), ("reseau_hz_reg", "reseau_frequence_hz", 100.0)):
+                x = registre_brut(bruts[nom], RR.get(k))
+                if x is not None:
+                    par[nom][cle] = round(x / div, 2)
+    except Exception:
+        pass
     marque_det = os.path.join(fc.RUN, "detection_muet")   # v1.7a : au plus une detection toutes les 10 min
     try:
         recent = time.time() - os.path.getmtime(marque_det) < 600
@@ -1013,6 +1054,13 @@ def releve_plusieurs(rec, deja=False):
     ref = par[chg]
     val = {k: ref[k] for k in ("reseau_tension_v", "reseau_frequence_hz", "sortie_tension_v", "sortie_frequence_hz",
                                "batterie_tension_v", "batterie_soc_pct", "mode_brut") if k in ref}
+    if (val.get("reseau_tension_v") or 0) < 150:  # v1.8f : reseau present si UNE phase le voit (la nuit le chargeur deduit est arbitraire)
+        vus = [n for n in ok if (par[n].get("reseau_tension_v") or 0) >= 150]
+        if vus:
+            m = max(vus, key=lambda n: par[n]["reseau_tension_v"])
+            val["reseau_tension_v"] = par[m]["reseau_tension_v"]
+            if par[m].get("reseau_frequence_hz") is not None:
+                val["reseau_frequence_hz"] = par[m]["reseau_frequence_hz"]
     for k in ("pv_w", "charge_puissance_w", "charge_apparente_va", "batterie_courant_a", "batterie_puissance_w"):
         xs = [par[n][k] for n in ok if par[n].get(k) is not None]
         if xs:
@@ -1896,6 +1944,8 @@ def cycle(t0, force=False, envoyer=True):
                 s["diag"]["standard"] = std                                                  # v1.8
                 s["diag"]["wifi"] = wifi_pour_diag(wifi) if "erreur" not in wifi else wifi   # v1.8b
                 s["diag"]["batterie"] = {"ref": rec.get("soc_reference"), "regl": reglages_distants()}   # v1.8b
+                if rec.get("brut_par_convertisseur"):     # v1.8f : registres bruts de chaque convertisseur (archives BRUTS_CONV)
+                    s["bruts"] = rec["brut_par_convertisseur"]
                 s["diag"]["demarrages"] = [[x.get("t", "")[:16], x.get("up"), x.get("hv")] for x in (fc.lire_json(p_data("demarrages.json"), []) or [])[-5:]]
                 etat["diag_up"] = up if reste >= 6 else up - DIAG_PERIODE_S + 300   # leger : essais complets 5 min apres
         except Exception as e:
