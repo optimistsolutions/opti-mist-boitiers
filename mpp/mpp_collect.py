@@ -82,6 +82,10 @@ v1.7b (27/11 01h, checking etendu : relecture contradictoire independante + veil
   - aucune detection hors du verrou ; --sante, --show, --evenements ne touchent pas aux cables ;
   - --test joue 3 cycles complets dans un dossier temporaire (une mise a jour cassee est refusee et retiree) ;
   - temperature du boitier : 75 C a la montee, 70 C a la descente ; 6 h sans internet -> redemarrage (1 fois / 12 h).
+v1.8g (22/12 09h, GO S.S. 08h52, OPTI-111 / OPTI-112) : SONDE DE REGISTRES. Les blocs 0x1100-0x115F de ces Felicity ne
+  contiennent aucune tension reseau (0x1117 = 0, 0x1118 = 65535) alors que le reseau est present : modele plus recent
+  (0x1104 = 46305-47331 contre 62689 au 108) suppose. Reglage a distance « sonde » (ex. 1160-11FF,2100-213F, 512 registres
+  au plus, lecture seule, a chaque diagnostic) : les blocs lus partent avec les registres bruts (BRUTS_CONV, « FELICITYn+sonde »).
 v1.8f (21/12 21h, GO S.S. 21h07, OPTI-111 / OPTI-112) : TENSION RESEAU DES FELICITY TRIPHASES. Sur ces 2 sites le registre 0x1117
   vaut 0 alors que les 3 ecrans affichent AC IN ~230 V (M S.S. 21/12) ; 061 et 108 le lisent bien. (1) Les registres bruts de chaque
   convertisseur partent avec le diagnostic (sante.bruts, archives BRUTS_CONV) pour reperer le bon registre ; (2) reglages a distance
@@ -192,7 +196,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8f"
+VERSION = "mpp 1.8g"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -697,6 +701,10 @@ def appliquer_reglages(r):
     bat = str(r.get("batteries") or "").strip().upper()
     if bat and lire_batteries(bat) is None:
         return "reglages=refuses(batteries)"
+    if r.get("sonde"):                                # v1.8g : plages de registres a sonder (lecture seule)
+        if plages_sonde(r.get("sonde")) is None:
+            return "reglages=refuses(sonde)"
+        neuf["sonde"] = str(r.get("sonde")).strip().upper()
     for k in ("reseau_reg", "reseau_hz_reg"):         # v1.8f : registre Felicity de la tension / frequence reseau (hex)
         x = str(r.get(k) or "").strip().upper()
         if x:
@@ -1584,6 +1592,50 @@ def _essai_brut(port, baud, trame, attente):
         os.close(fd)
 
 
+def plages_sonde(txt):
+    """v1.8g : « 1160-11FF,2100-213F » → [(0x1160, 0x11FF), ...] ; au plus 4 plages et 512 registres, alignees sur 16. None si invalide."""
+    out, total = [], 0
+    for m in [x.strip() for x in str(txt or "").upper().split(",") if x.strip()][:4]:
+        try:
+            a, b = [int(y, 16) for y in m.split("-")]
+        except ValueError:
+            return None
+        a &= 0xFFF0
+        if not (0x1000 <= a <= b <= 0x3FFF) or b - a > 0x1FF:
+            return None
+        out.append((a, b))
+        total += b - a + 1
+    return out if out and total <= 512 else None
+
+
+def sonde_registres(txt):
+    """v1.8g (GO S.S. 22/12 08h52) : LECTURE SEULE (fonction 03) de plages de registres choisies a distance sur chaque
+    Felicity, esclave 1, blocs de 16, un seul essai par bloc. Sert a trouver ou un modele plus recent range la tension
+    reseau (0x1117 = 0 et 0x1118 = 65535 sur OPTI-111 / OPTI-112). Un bloc refuse par le convertisseur vaut null."""
+    pl = plages_sonde(txt)
+    if not pl:
+        return {}
+    res = {}
+    for nom, port, marque in CONVERTISSEURS:
+        if marque != "FELICITY":
+            continue
+        d = {}
+        try:
+            fc.PORT = port
+            fd = fc.ouvrir()
+            time.sleep(0.3)
+            for a, b in pl:
+                for x in range(a, b + 1, 16):
+                    r = fc.lire(fd, x, 16, 1, 1)
+                    d["%04X" % x] = list(r) if r else None
+                    time.sleep(0.05)
+            os.close(fd)
+        except OSError as e:
+            d["erreur"] = type(e).__name__
+        res[nom] = d
+    return res
+
+
 def identite_adresses(port):
     """v1.7i (GO S.S. 29/11 03h51) : sur une prise Felicity, lit les adresses 1 a 3 (lecture seule, 1 requete chacune,
     registres 0x1108-0x1116) : SOC, tension et puissance de sortie, courant batterie, + temps de reponse (ms) et une
@@ -1945,7 +1997,13 @@ def cycle(t0, force=False, envoyer=True):
                 s["diag"]["wifi"] = wifi_pour_diag(wifi) if "erreur" not in wifi else wifi   # v1.8b
                 s["diag"]["batterie"] = {"ref": rec.get("soc_reference"), "regl": reglages_distants()}   # v1.8b
                 if rec.get("brut_par_convertisseur"):     # v1.8f : registres bruts de chaque convertisseur (archives BRUTS_CONV)
-                    s["bruts"] = rec["brut_par_convertisseur"]
+                    s["bruts"] = dict(rec["brut_par_convertisseur"])
+                    try:                                  # v1.8g : sonde de registres hors 0x1100-0x115F, plages choisies a distance
+                        sd = sonde_registres(reglages_distants().get("sonde"))
+                        for n in sd:
+                            s["bruts"][n + "+sonde"] = sd[n]
+                    except Exception:
+                        pass
                 s["diag"]["demarrages"] = [[x.get("t", "")[:16], x.get("up"), x.get("hv")] for x in (fc.lire_json(p_data("demarrages.json"), []) or [])[-5:]]
                 etat["diag_up"] = up if reste >= 6 else up - DIAG_PERIODE_S + 300   # leger : essais complets 5 min apres
         except Exception as e:
