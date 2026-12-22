@@ -1,7 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.2a du 30/11/2026 : tableau de bord injoignable (4G instable, erreur SSL M 30/11 10h09) -> 2 essais puis
+OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.3 du 22/12/2026, GO S.S. 22/12 20h30, audit des boitiers : CONTROLE DE
+SANTE apres installation - le test « --test » valide du code qui tourne, pas des chiffres justes ; apres un test OK, le verificateur attend
+le premier vrai releve de la nouvelle version (7 min au plus) et le compare au dernier releve d'avant : statut OK, convertisseurs lus et
+champs renseignes au moins egaux (80 % des champs). Sinon, ou sans releve : RETOUR AUTOMATIQUE a la version precedente, signale au tableau
+de bord (« sante » dans le resultat). Fichier de releve : cle « sante » du composant, ou /run/opti061/dernier.json pour le lecteur.
+PALIERS : une approbation peut porter « ref » (empreinte complete de commit du depot public, 40 caracteres hexadecimaux) : le fichier est
+alors pris a ce commit et non sur main -> deux versions peuvent coexister (banc OPTI-098, puis 1 client, puis tous) ;
+v1.2a du 30/11/2026 : tableau de bord injoignable (4G instable, erreur SSL M 30/11 10h09) -> 2 essais puis
 sortie propre, sans trace d'erreur ; v1.2 du 29/11/2026 : telechargement limite a 60 s, une 4G
 qui ne repond plus bloquait la mise a jour sans fin, M 29/11 03h10 sur OPTI-111 ; v1.1 du 16/11/2026 : retour arriere aussi si le test depasse le delai ; v1.0 GO S.S. 15/11/2026 22h35)
 
@@ -35,7 +42,7 @@ import tempfile
 import time
 import urllib.request
 
-VERSION = "1.2a (30/11/2026)"
+VERSION = "1.3 (22/12/2026)"
 CONF = "/etc/opti-maj/maj.conf"
 JOURNAL = "/var/lib/opti-maj/journal.log"
 
@@ -93,6 +100,57 @@ def approbations(cfg):
     return r.get("maj") or {}
 
 
+SANTE_DEFAUT = {"mpp_collect.py": "/run/opti061/dernier.json", "felicity_collect.py": "/run/opti061/dernier.json"}   # v1.3
+SANTE_ATTENTE_S, SANTE_PAS_S, SANTE_PART = 420, 20, 0.8
+
+
+def etat_sante(chemin):
+    """v1.3 : resume du dernier releve : {t, version, statut, lus, n} (n = valeurs numeriques renseignees). None si illisible."""
+    try:
+        with open(chemin, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    v = d.get("valeurs") or {}
+    n = sum(1 for x in v.values() if isinstance(x, (int, float)) and not isinstance(x, bool))
+    return {"t": d.get("horodatage"), "version": str(d.get("version") or ""), "statut": d.get("statut"),
+            "lus": v.get("convertisseurs_lus", v.get("onduleurs_lus")), "n": n}
+
+
+def verdict_sante(avant, apres):
+    """v1.3 : (ok, texte). Compare le premier releve de la nouvelle version au dernier releve d'avant."""
+    if apres is None:
+        return False, "aucun releve de la nouvelle version en %d min" % (SANTE_ATTENTE_S // 60)
+    if apres.get("statut") != "OK" and (avant or {}).get("statut") == "OK":
+        return False, "statut %s (avant OK)" % apres.get("statut")
+    if avant:
+        if avant.get("lus") is not None and (apres.get("lus") or 0) < avant["lus"]:
+            return False, "convertisseurs lus %s (avant %s)" % (apres.get("lus"), avant["lus"])
+        if apres["n"] < SANTE_PART * avant["n"]:
+            return False, "champs renseignes %d (avant %d)" % (apres["n"], avant["n"])
+    return True, "sante ok (%s lus, %d champs)" % (apres.get("lus"), apres["n"])
+
+
+def attendre_releve(chemin, avant, attente=None, pas=None):
+    """v1.3 : attend un releve plus recent que « avant » ; retourne son etat, ou None a l'echeance."""
+    fin = time.time() + (SANTE_ATTENTE_S if attente is None else attente)
+    while True:
+        e = etat_sante(chemin)
+        if e and e.get("t") and e.get("t") != (avant or {}).get("t"):
+            return e
+        if time.time() >= fin:
+            return None
+        time.sleep(SANTE_PAS_S if pas is None else pas)
+
+
+def url_depot(base, ref):
+    """v1.3 : adresse du depot a un commit donne (paliers) ; base si ref absent ou invalide."""
+    r = str(ref or "").strip().lower()
+    if not (len(r) == 40 and all(c in "0123456789abcdef" for c in r)):   # empreinte complete (les adresses brutes exigent les 40 caracteres)
+        return base
+    return base.rstrip("/").rsplit("/", 1)[0] + "/" + r
+
+
 def sha(chemin):
     h = hashlib.sha256()
     with open(chemin, "rb") as f:
@@ -128,7 +186,7 @@ def appliquer(cfg, essai):
             continue
         if os.path.exists(cible) and sha(cible) == attendu:
             continue
-        url = "%s/%s" % (cfg["depot_url"], comp["source"])
+        url = "%s/%s" % (url_depot(cfg["depot_url"], a.get("ref")), comp["source"])   # v1.3 : paliers
         if essai:
             log("[verification] %s : version %s a installer depuis %s" % (nom, a.get("version", "?"), url))
             continue
@@ -145,6 +203,8 @@ def appliquer(cfg, essai):
                 continue
             if cible.endswith(".py"):
                 subprocess.run([sys.executable, "-m", "py_compile", tmp.name], check=True, capture_output=True)
+            fs = comp.get("sante") or SANTE_DEFAUT.get(nom)   # v1.3 : releve de reference avant installation
+            avant_s = etat_sante(fs) if fs else None
             if os.path.exists(cible):
                 shutil.copy2(cible, cible + ".precedent")
             mode = os.stat(cible).st_mode if os.path.exists(cible) else 0o755
@@ -155,14 +215,20 @@ def appliquer(cfg, essai):
             if comp.get("test"):
                 r = subprocess.run(comp["test"], shell=True, capture_output=True, text=True, timeout=240)
                 ok = r.returncode == 0
+            txt_s = ""
+            if ok and fs and avant_s:                     # v1.3 : controle de sante sur un vrai releve
+                ok, txt_s = verdict_sante(avant_s, attendre_releve(fs, avant_s))
+                log("%s : controle de sante : %s." % (nom, txt_s))
+                if not ok:
+                    txt_s = "sante: " + txt_s
             if not ok:
                 if os.path.exists(cible + ".precedent"):
                     shutil.copy2(cible + ".precedent", cible)
-                log("%s : test en ECHEC apres installation -> RETOUR a la version precedente." % nom)
-                bilan.append("%s retour arriere" % nom)
+                log("%s : %s apres installation -> RETOUR a la version precedente." % (nom, txt_s or "test en ECHEC"))
+                bilan.append("%s retour arriere%s" % (nom, (" (" + txt_s[:40] + ")") if txt_s else ""))
             else:
-                log("%s : version %s installee (empreinte %s), test OK." % (nom, a.get("version", "?"), attendu[:12]))
-                bilan.append("%s %s ok" % (nom, a.get("version", "?")))
+                log("%s : version %s installee (empreinte %s), test OK%s." % (nom, a.get("version", "?"), attendu[:12], (", " + txt_s) if txt_s else ""))
+                bilan.append("%s %s ok%s" % (nom, a.get("version", "?"), " sante" if txt_s else ""))
         except Exception as e:
             if remplace and os.path.exists(cible + ".precedent"):   # v1.1 (audit N13 add. 2, B#2) : retour aussi si le test depasse le delai ou plante
                 shutil.copy2(cible + ".precedent", cible)

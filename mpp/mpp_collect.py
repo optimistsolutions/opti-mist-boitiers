@@ -82,6 +82,13 @@ v1.7b (27/11 01h, checking etendu : relecture contradictoire independante + veil
   - aucune detection hors du verrou ; --sante, --show, --evenements ne touchent pas aux cables ;
   - --test joue 3 cycles complets dans un dossier temporaire (une mise a jour cassee est refusee et retiree) ;
   - temperature du boitier : 75 C a la montee, 70 C a la descente ; 6 h sans internet -> redemarrage (1 fois / 12 h).
+v1.8i (22/12 21h, GO S.S. 20h30, audit des boitiers etape 2) : (1) reseau_reg / reseau_hz_reg acceptes sur toute la plage
+  de la sonde (0x1000-0x3FFF) : hors des blocs deja lus, le registre est lu seul (1 requete, lecture seule) a chaque releve
+  complet ; plus besoin d'une nouvelle version quand le bon registre est ailleurs. (2) SONDE AUTOMATIQUE : si le reseau du site
+  lu par les Felicity reste <= 50 V pendant 24 h et qu'aucune sonde n'est reglee a distance, les plages 1160-118F, 1200-121F et
+  2110-215F (160 registres, lecture seule) sont lues au diagnostic ; autodiagnostic « reseau » niveau 1 avec la duree.
+  (3) Autodiagnostic « tunnel » : le service du tunnel est opti-tunnel (install_tunnel.sh), cloudflared seulement en repli
+  (le tunnel actif du 061 etait vu « absent »).
 v1.8h (22/12 09h30, GO S.S. 09h11) : MISE A JOUR MAINTENANT. Reglage a distance « maj » (jeton horodate) : a chaque nouveau
   jeton, le boitier lance tout de suite son verificateur habituel (opti-maj : approbation + empreinte + retour arriere),
   sans attendre 7h30 / 13h00. Un meme jeton ne relance rien.
@@ -199,7 +206,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8h"
+VERSION = "mpp 1.8i"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -711,7 +718,7 @@ def appliquer_reglages(r):
     for k in ("reseau_reg", "reseau_hz_reg"):         # v1.8f : registre Felicity de la tension / frequence reseau (hex)
         x = str(r.get(k) or "").strip().upper()
         if x:
-            if not (len(x) == 4 and all(c in "0123456789ABCDEF" for c in x) and 0x1100 <= int(x, 16) <= 0x115F):
+            if not (len(x) == 4 and all(c in "0123456789ABCDEF" for c in x) and 0x1000 <= int(x, 16) <= 0x3FFF):   # v1.8i
                 return "reglages=refuses(%s)" % k
             neuf[k] = x
     ins = r.get("installes")                          # v1.8d : nombre installe (comparaison seulement)
@@ -973,7 +980,10 @@ def autodiagnostic(rec, s, wifi):
     except Exception:
         pass
     try:
-        a = subprocess.run(["systemctl", "is-active", "cloudflared"], capture_output=True, text=True, timeout=5).stdout.strip()
+        a = subprocess.run(["systemctl", "is-active", "opti-tunnel"], capture_output=True, text=True, timeout=5).stdout.strip()   # v1.8i
+        if a != "active":
+            a2 = subprocess.run(["systemctl", "is-active", "cloudflared"], capture_output=True, text=True, timeout=5).stdout.strip()
+            a = a2 if a2 == "active" else a
         ajoute("tunnel", 0 if a == "active" else 1, a or "absent")
     except Exception:
         pass
@@ -1042,6 +1052,8 @@ def releve_plusieurs(rec, deja=False):
                 continue
             for k, cle, div in (("reseau_reg", "reseau_tension_v", 10.0), ("reseau_hz_reg", "reseau_frequence_hz", 100.0)):
                 x = registre_brut(bruts[nom], RR.get(k))
+                if x is None and RR.get(k):           # v1.8i : registre hors des blocs lus -> lu seul (lecture seule)
+                    x = lire_registre_seul(port, RR.get(k))
                 if x is not None:
                     par[nom][cle] = round(x / div, 2)
     except Exception:
@@ -1624,6 +1636,44 @@ def plages_sonde(txt):
     return out if out and total <= 512 else None
 
 
+def lire_registre_seul(port, adr):
+    """v1.8i : LECTURE SEULE (fonction 03) d'un registre Felicity (hex « 1165 », 0x1000-0x3FFF), esclave 1, un essai. None si refuse."""
+    try:
+        a = int(str(adr), 16)
+    except ValueError:
+        return None
+    if not 0x1000 <= a <= 0x3FFF:
+        return None
+    try:
+        fc.PORT = port
+        fd = fc.ouvrir()
+        try:
+            time.sleep(0.2)
+            r = fc.lire(fd, a, 1, 1, 1)
+        finally:
+            os.close(fd)
+        return list(r)[0] if r else None
+    except (OSError, IndexError, TypeError):
+        return None
+
+
+SONDE_AUTO = "1160-118F,1200-121F,2110-215F"      # v1.8i : plages lues si le reseau reste a 0 V 24 h (160 registres)
+RESEAU_ZERO_S = 24 * 3600
+
+
+def suivre_reseau_zero(rec, etat, maint=None):
+    """v1.8i : duree (s) depuis laquelle le reseau du site lu par les Felicity reste <= 50 V ; 0 si present ou non lu."""
+    maint = time.time() if maint is None else maint
+    v = rec.get("valeurs") or {}
+    rt = v.get("reseau_tension_v")
+    felicity = any(c[2] == "FELICITY" for c in (CONVERTISSEURS or []))
+    if not felicity or rt is None or rt > 50:
+        etat.pop("r0_depuis", None)
+        return 0
+    etat.setdefault("r0_depuis", maint)
+    return maint - etat["r0_depuis"]
+
+
 def sonde_registres(txt):
     """v1.8g (GO S.S. 22/12 08h52) : LECTURE SEULE (fonction 03) de plages de registres choisies a distance sur chaque
     Felicity, esclave 1, blocs de 16, un seul essai par bloc. Sert a trouver ou un modele plus recent range la tension
@@ -1997,6 +2047,9 @@ def cycle(t0, force=False, envoyer=True):
         try:                                              # v1.8d : autodiagnostic (jamais bloquant)
             installer_commandes()
             s["autodiag"] = autodiagnostic(rec, s, wifi)
+            etat["r0_s"] = suivre_reseau_zero(rec, etat)  # v1.8i
+            if etat["r0_s"] >= RESEAU_ZERO_S:
+                s["autodiag"].append(["reseau", 1, "reseau a 0 V depuis %d h : sonde automatique" % (etat["r0_s"] // 3600)])
         except Exception as e:
             s["autodiag_erreur"] = type(e).__name__
         try:                                              # v1.7d : diagnostic des prises si un convertisseur manque
@@ -2015,7 +2068,10 @@ def cycle(t0, force=False, envoyer=True):
                 if rec.get("brut_par_convertisseur"):     # v1.8f : registres bruts de chaque convertisseur (archives BRUTS_CONV)
                     s["bruts"] = dict(rec["brut_par_convertisseur"])
                     try:                                  # v1.8g : sonde de registres hors 0x1100-0x115F, plages choisies a distance
-                        sd = sonde_registres(reglages_distants().get("sonde"))
+                        pl = reglages_distants().get("sonde")
+                        if not pl and etat.get("r0_s", 0) >= RESEAU_ZERO_S:   # v1.8i : sonde automatique apres 24 h a 0 V
+                            pl = SONDE_AUTO
+                        sd = sonde_registres(pl)
                         for n in sd:
                             s["bruts"][n + "+sonde"] = sd[n]
                     except Exception:
