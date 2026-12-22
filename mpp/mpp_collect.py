@@ -82,6 +82,9 @@ v1.7b (27/11 01h, checking etendu : relecture contradictoire independante + veil
   - aucune detection hors du verrou ; --sante, --show, --evenements ne touchent pas aux cables ;
   - --test joue 3 cycles complets dans un dossier temporaire (une mise a jour cassee est refusee et retiree) ;
   - temperature du boitier : 75 C a la montee, 70 C a la descente ; 6 h sans internet -> redemarrage (1 fois / 12 h).
+v1.8h (22/12 09h30, GO S.S. 09h11) : MISE A JOUR MAINTENANT. Reglage a distance « maj » (jeton horodate) : a chaque nouveau
+  jeton, le boitier lance tout de suite son verificateur habituel (opti-maj : approbation + empreinte + retour arriere),
+  sans attendre 7h30 / 13h00. Un meme jeton ne relance rien.
 v1.8g (22/12 09h, GO S.S. 08h52, OPTI-111 / OPTI-112) : SONDE DE REGISTRES. Les blocs 0x1100-0x115F de ces Felicity ne
   contiennent aucune tension reseau (0x1117 = 0, 0x1118 = 65535) alors que le reseau est present : modele plus recent
   (0x1104 = 46305-47331 contre 62689 au 108) suppose. Reglage a distance « sonde » (ex. 1160-11FF,2100-213F, 512 registres
@@ -196,7 +199,7 @@ sys.path.insert(0, ICI)
 import felicity_collect as fc      # stockage, rattrapage, envoi (v1.7)
 import mpp_probe as mp             # trame, CRC, liaison serie / USB (v1.1)
 
-VERSION = "mpp 1.8g"
+VERSION = "mpp 1.8h"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -724,11 +727,24 @@ def appliquer_reglages(r):
         neuf["soc_source"] = src
     if bat:
         neuf["batteries"] = bat
+    txt_maj = ""
+    jeton = str(r.get("maj") or "").strip()            # v1.8h : « mise a jour maintenant » demandee par le tableau de bord
+    if jeton:
+        if not (8 <= len(jeton) <= 25 and all(c in "0123456789T:-" for c in jeton)):
+            return "reglages=refuses(maj)"
+        neuf["maj"] = jeton
+        if jeton != reglages_distants().get("maj"):
+            try:                                      # le verificateur de mises a jour habituel (approbation + empreinte + retour arriere)
+                subprocess.Popen(["systemctl", "start", "--no-block", "opti-maj.service"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                txt_maj = " maj=demandee"
+            except Exception as e:
+                txt_maj = " maj=erreur(%s)" % type(e).__name__
     if neuf == reglages_distants():
         return ""
     os.makedirs(os.path.dirname(REGL_DIST), exist_ok=True)
     fc.ecrire_json(REGL_DIST, neuf)
-    return "reglages=mis_a_jour"
+    return "reglages=mis_a_jour" + txt_maj
 
 
 def soc_reference(val):
