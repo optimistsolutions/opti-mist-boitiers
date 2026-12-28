@@ -1,5 +1,5 @@
 #!/bin/sh
-# OPTI-MIST SOLUTIONS - Installation de la mise a jour automatique (v1.4, 27/11/2026 : boitier universel -> composant
+# OPTI-MIST SOLUTIONS - Installation de la mise a jour automatique (v1.5, 28/12/2026 : reglages_dec.py et reglage_ecrire.py ; v1.4, 27/11/2026 : boitier universel -> composant
 #   mpp_probe.py ajoute, tests par mpp_collect.py --test (lecteur et module commun), GO S.S. 26/11 ; v1.3, 25/11/2026 : boitier universel -> composant
 #   mpp_collect.py ajoute si le lecteur universel est installe (/opt/opti061/mpp_collect.py), GO S.S. 25/11 ; v1.2, 24/11/2026 : tout nouveau boitier Felicity OPTI-XXX,
 #   composants felicity_collect.py + wifi_config.py, GO S.S. 24/11 « on fait tout aujourd'hui » ; v1.1, 22/11/2026 : 7h30 ET 13h ; v1.0, 15/11/2026)
@@ -70,6 +70,16 @@ test = /usr/bin/python3 /opt/opti061/mpp_collect.py --test >/dev/null
 source = mpp/mpp_probe.py
 chemin = /opt/opti061/mpp_probe.py
 test = /usr/bin/python3 /opt/opti061/mpp_collect.py --test >/dev/null
+
+[composant:reglages_dec.py]
+source = mpp/reglages_dec.py
+chemin = /opt/opti061/reglages_dec.py
+test = /usr/bin/python3 /opt/opti061/reglages_dec.py >/dev/null
+
+[composant:reglage_ecrire.py]
+source = mpp/reglage_ecrire.py
+chemin = /opt/opti061/reglage_ecrire.py
+test = /usr/bin/python3 /opt/opti061/reglage_ecrire.py --essai >/dev/null 2>&1
 EOC
   fi
   ;;
