@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Lecture des REGLAGES des convertisseurs (etape 1, decision S.S. du 28/12/2026)
-reglages_dec v1.0 du 28/12/2026 : DECODAGE seulement, aucun acces au materiel dans ce fichier.
+reglages_dec v1.1 du 28/12/2026 (v1.1 : egalisation QBEQI ; SRNE HYP du banc compare a l'ecran, M 20h34 : E001 = charge totale
+/10 A, E204 et E20F n'ont pas d'equivalent dans son menu, donc « a_verifier » ; 20 reglages MPP confirmes a l'ecran du banc, M 20h11 ; v1.0) : DECODAGE seulement, aucun acces au materiel dans ce fichier.
 
 Entree : les reponses brutes deja lues en LECTURE SEULE par mpp_collect (memoire des convertisseurs) :
   - MPP / Voltronic (PI30) : QPIRI, QFLAG, QMCHGCR, QMUCHGCR (questions, jamais de commande de reglage)
@@ -52,6 +53,7 @@ PI30_QFLAG = {"a": "buzzer", "b": "bypass_surcharge", "j": "economie_energie", "
 SRNE_TYPES = ["Personnalise", "Plomb ouvert", "Plomb scelle", "Gel", "Lithium", "Lithium", "Lithium", "Lithium",
               "Lithium", "Lithium", "Lithium", "Lithium", "Lithium", "Lithium", "Lithium"]
 SRNE_E = {  # registre: (cle, echelle, unite, libelles, base_12v)
+    0xE001: ("charge_max_totale_a", 10, "A", None, False),
     0xE002: ("batterie_capacite_ah", 1, "Ah", None, False),
     0xE003: ("systeme_tension_v", 1, "V", None, False),
     0xE004: ("batterie_type", 1, "", SRNE_TYPES, False),
@@ -107,6 +109,12 @@ def decoder_mpp(brut):
     for q2, cle in (("QMCHGCR", "choix_charge_max_totale_a"), ("QMUCHGCR", "choix_charge_max_reseau_a")):
         if brut.get(q2):
             out[cle] = {"valeur": [_num(x) for x in brut[q2].lstrip("(").split()], "unite": "A", "source": q2}
+    e = (brut.get("QBEQI") or "").lstrip("(").split()      # v1.1 : egalisation (programmes 33 a 37)
+    if len(e) >= 8:
+        out["egalisation_active"] = {"valeur": e[0] == "1", "texte": "Oui" if e[0] == "1" else "Non", "source": "QBEQI[0]"}
+        for i, cle, u in ((1, "egalisation_duree_min", "min"), (2, "egalisation_intervalle_j", "jours"),
+                          (5, "egalisation_tension_v", "V"), (7, "egalisation_delai_max_min", "min")):
+            out[cle] = {"valeur": _num(e[i]), "unite": u, "source": "QBEQI[%d]" % i}
     return out, inconnus
 
 
@@ -128,6 +136,8 @@ def decoder_srne(brut):
         r = regs[a]
         if lib is not None:
             out[cle] = {"valeur": r, "texte": lib[r] if 0 <= r < len(lib) else "code %d" % r, "source": "%04X" % a}
+            if a in (0xE204, 0xE20F):                 # v1.1 : sens variable selon la serie (menu HYP different)
+                out[cle]["a_verifier"] = "sens non confirme a l'ecran pour cette serie"
             continue
         v = r / ech
         d = {"valeur": round(v, 2), "unite": unite, "source": "%04X" % a}

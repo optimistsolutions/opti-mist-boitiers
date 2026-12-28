@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+v1.9b (28/12/2026, banc OPTI-012, M 20h34) : le SRNE refuse un bloc de 32 registres a partir de 0xE000 (il en accepte 16, M 20/11,
+  24/11, 26/11 et 02/12) : reglages lus par blocs de 16. Avant, les tensions batterie du SRNE n'etaient jamais lues.
 v1.9a (28/12/2026, GO S.S. 18h41 : la regle « le boitier lit seulement » est remplacee ; etape 1 = LIRE LES REGLAGES) :
   reglages des convertisseurs lus chaque HEURE (au lieu d'une fois par jour), toujours en LECTURE SEULE :
   MPP QPIRI, QFLAG, QVFW, QBEQI + QMCHGCR, QMUCHGCR ; SRNE 0xE000-0xE03F + 0xE200-0xE21F (fonction 03).
@@ -217,7 +219,7 @@ except ImportError:
     rd = None
 REGLAGES_LUS = {}                  # v1.9a : {nom: reglages lus dans ce cycle}
 
-VERSION = "mpp 1.9a"
+VERSION = "mpp 1.9b"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -1238,8 +1240,8 @@ MINUTES_RAM = os.path.join(fc.RUN, "minutes.jsonl")
 MPP_MEMOIRE = ("QPIRI", "QFLAG", "QVFW", "QBEQI", "QMCHGCR", "QMUCHGCR")   # v1.9a : choix de courants (questions)
 for _q in MPP_MEMOIRE:
     assert _q.startswith("Q"), _q                # interrogation seulement
-SRNE_MEMOIRE = ((0xF800, 32), (0xF820, 32), (0xF840, 32), (0xF860, 32), (0xE000, 32), (0xE020, 32),
-                (0xE200, 32))                                  # v1.9a : reglages onduleur (priorites, courants), fonction 03
+SRNE_MEMOIRE = ((0xF800, 32), (0xF820, 32), (0xF840, 32), (0xF860, 32), (0xE000, 16), (0xE010, 16), (0xE020, 16),
+                (0xE200, 16), (0xE210, 16))   # v1.9b : 16 au plus ;                                  # v1.9a : reglages onduleur (priorites, courants), fonction 03
 TYPES_EVENEMENTS = ("demarrage_boitier", "heure_synchronisee", "coupure_reseau", "retour_reseau", "changement_mode",
                     "avertissement", "convertisseur_absent", "convertisseur_retour", "detection_refaite",
                     "journal_defauts", "reglages_modifies", "temperature_boitier", "disque_presque_plein",
