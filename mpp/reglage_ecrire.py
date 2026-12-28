@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - MODIFIER UN REGLAGE d'un convertisseur (etape 2, decision S.S. du 28/12/2026)
-reglage_ecrire v1.1 du 28/12/2026 (v1.1 : SRNE lu par blocs de 16 ; MPP : un courant de charge hors de la liste donnee par
+reglage_ecrire v1.2 du 28/12/2026 (v1.2 : banc SRNE, M 20h42 : ecriture acceptee mais relecture muette juste apres ;
+relecture repetee pendant 30 s au plus, et --retour possible aussi apres un resultat « non_verifie » ; v1.1 : SRNE lu par blocs de 16 ; MPP : un courant de charge hors de la liste donnee par
 le convertisseur est refuse ; v1.0 : ecriture et retour prouves au banc sur MPP 5 kVA, M 20h18-20h21). BANC D'ABORD : aucun site client avant validation au banc.
 
 Ce programme n'est JAMAIS lance tout seul (aucun minuteur, aucune commande a distance automatique). Il est lance a la
@@ -32,7 +33,7 @@ import felicity_collect as fc      # liaison Modbus 9600, CRC, dossiers
 import mpp_probe as mp             # trame PI30, liaison 2400
 import reglages_dec as rd          # decodage (lecture avant / apres)
 
-VERSION = "reglage_ecrire 1.1"
+VERSION = "reglage_ecrire 1.2"
 ORDRE = "MODIFIER MAINTENANT"
 JOURNAL = os.path.join(fc.DATA, "reglages_journal.jsonl")
 
@@ -217,7 +218,7 @@ def derniere_valeur_avant(conv, cle):
     except OSError:
         return None
     for x in reversed(lignes):
-        if x.get("conv") == conv and x.get("reglage") == cle and x.get("resultat") == "fait":
+        if x.get("conv") == conv and x.get("reglage") == cle and x.get("resultat") in ("fait", "non_verifie"):
             return x.get("avant")
     return None
 
@@ -306,8 +307,13 @@ def modifier():
         else:
             ok_ecr, texte = ecrire_srne(port, adr, cmd[0], cmd[1])
         time.sleep(1.5)
-        _, apres = lire(marque, port, adr)
-        v_apres = valeur_actuelle(apres, cle)
+        fin, v_apres = time.time() + 30, None
+        while True:                                             # v1.2 : le SRNE peut rester muet apres une ecriture
+            _, apres = lire(marque, port, adr)
+            v_apres = valeur_actuelle(apres, cle)
+            if (v_apres is not None and abs(float(v_apres) - float(v)) < 0.051) or not ok_ecr or time.time() > fin:
+                break
+            time.sleep(3)
         verifie = ok_ecr and v_apres is not None and abs(float(v_apres) - float(v)) < 0.051
         resultat = "fait" if verifie else ("refuse" if not ok_ecr else "non_verifie")
         journal({"horodatage": dt.datetime.now().isoformat(timespec="seconds"), "site": site, "conv": nom,
@@ -316,6 +322,8 @@ def modifier():
                  "resultat": resultat, "qui": qui, "pourquoi": pourquoi, "urgence": urgence,
                  "retour": "--retour" in sys.argv, "version": VERSION})
         print("%s : %s (relu %s, %s)" % (cle, resultat.upper(), v_apres, texte))
+        if resultat == "non_verifie":
+            print("ATTENTION : la commande a ete acceptee mais n'a pas pu etre relue. Verifier l'ecran, puis --lister ; --retour remet %s." % v_avant)
         sys.exit(0 if verifie else 2)
     finally:
         g.close()
