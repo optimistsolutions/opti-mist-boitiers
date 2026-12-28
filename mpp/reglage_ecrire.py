@@ -2,14 +2,17 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - MODIFIER UN REGLAGE d'un convertisseur (etape 2, decision S.S. du 28/12/2026)
-reglage_ecrire v1.4 du 28/12/2026 (v1.4 : banc SRNE, M 21h14 : commande ignoree car envoyee aussitot apres la lecture de controle ;
+reglage_ecrire v1.5 du 28/12/2026 (v1.5, demande S.S. 21h43 : ordre donne depuis le tableau de bord par un administrateur identifie,
+venu chercher par le boitier (aucune connexion entrante), memes garde-fous ; un ordre n'est execute qu'une fois et expire ; refus si la
+valeur a change depuis l'affichage ou si l'ensemble des tensions devient incoherent ; trace de chaque modification et de chaque
+connexion SSH gardee puis envoyee hors du boitier ; v1.4 : banc SRNE, M 21h14 : commande ignoree car envoyee aussitot apres la lecture de controle ;
 0,5 s de silence avant d'ecrire, et une seule repetition si la relecture montre l'ancienne valeur ; v1.3 : liaison sure de mpp_probe v1.3 ; la liaison est verifiee par une lecture JUSTE AVANT
 l'ecriture, sur la meme connexion ; seule la relecture decide de « fait » ; v1.2 : banc SRNE, M 20h42 : ecriture acceptee mais relecture muette juste apres ;
 relecture repetee pendant 30 s au plus, et --retour possible aussi apres un resultat « non_verifie » ; v1.1 : SRNE lu par blocs de 16 ; MPP : un courant de charge hors de la liste donnee par
 le convertisseur est refuse ; v1.0 : ecriture et retour prouves au banc sur MPP 5 kVA, M 20h18-20h21). BANC D'ABORD : aucun site client avant validation au banc.
 
-Ce programme n'est JAMAIS lance tout seul (aucun minuteur, aucune commande a distance automatique). Il est lance a la
-main, en root, par un administrateur (S.S. ou Raphaele) connecte au boitier en SSH par sa cle.
+Ce programme ne DECIDE jamais seul : il execute l'ordre d'un administrateur (S.S. ou Raphaele), donne soit a la main en SSH, soit
+dans le tableau de bord (v1.5 : --distant, lance par mpp_collect quand un ordre nominatif et non expire attend pour ce site).
 
 Garde-fous (tous obligatoires, dans cet ordre) :
   1. ordre ecrit : --ordre "MODIFIER MAINTENANT" (verrou du registre des changements) ;
@@ -28,17 +31,25 @@ Commandes :
   reglage_ecrire.py --conv MPP1 --reglage priorite_sortie --retour --ordre "MODIFIER MAINTENANT" --qui SS --pourquoi "..."
   reglage_ecrire.py --essai                       controle sans materiel (trames et bornes)
 """
-import datetime as dt, fcntl, json, os, sys, time
+import datetime as dt, fcntl, json, os, re, subprocess, sys, time, urllib.request, uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import felicity_collect as fc      # liaison Modbus 9600, CRC, dossiers
 import mpp_probe as mp             # trame PI30, liaison 2400
 import reglages_dec as rd          # decodage (lecture avant / apres)
 
-VERSION = "reglage_ecrire 1.4"
+VERSION = "reglage_ecrire 1.5"
 mp.securiser(fc)
 ORDRE = "MODIFIER MAINTENANT"
 JOURNAL = os.path.join(fc.DATA, "reglages_journal.jsonl")
+ORDRE_F = os.path.join(fc.DATA, "ordre_reglage.json")        # v1.5 : ordre recu du tableau de bord
+FAITS_F = os.path.join(fc.DATA, "ordres_faits.json")         # v1.5 : ordres deja pris (jamais deux fois)
+FILE_F = os.path.join(fc.DATA, "acces_a_envoyer.jsonl")      # v1.5 : traces pas encore recues par le tableau de bord
+CURSEUR_F = os.path.join(fc.DATA, "acces_ssh.curseur")
+FILE_MAX = 500
+PARAMS = None                                                # v1.5 : ordre distant (remplace la ligne de commande)
+DERNIER = ""                                                 # v1.5 : dernier motif d'arret
+TRACE = {}                                                   # v1.5 : derniere ligne du journal
 
 # Bornes donnees pour un systeme 48 V ; divisees par 2 pour 24 V. (cle, commande, format, min, max, pas, libelles)
 REGLAGES = {
@@ -66,6 +77,8 @@ SRNE_BLOCS = ((0xE000, 16), (0xE200, 16))        # 16 au plus : 32 refuse par le
 
 
 def sortir(msg, code=1):
+    global DERNIER
+    DERNIER = msg
     print(msg)
     sys.exit(code)
 
@@ -223,6 +236,245 @@ def journal(ligne):
     os.makedirs(os.path.dirname(JOURNAL), exist_ok=True)
     with open(JOURNAL, "a") as f:
         f.write(json.dumps(ligne, ensure_ascii=True) + "\n")
+    TRACE.clear()
+    TRACE.update(ligne)
+    tracer(dict({k: ligne.get(k) for k in ("conv", "reglage", "avant", "demande", "apres", "resultat", "qui", "pourquoi",
+                                           "urgence", "retour", "version")},
+                type="reglage", texte=ligne.get("reponse"), ordre=(PARAMS or {}).get("id"),
+                voie="tableau de bord" if PARAMS else "console du boitier"))
+
+
+# ---------------------------------------------------------------- v1.5 : traces a envoyer hors du boitier
+def _file(f):
+    """Lit les traces en attente, applique f(liste) -> liste, reecrit. Verrou propre (plusieurs programmes)."""
+    os.makedirs(os.path.dirname(FILE_F), exist_ok=True)
+    with open(FILE_F + ".verrou", "w") as g:
+        fcntl.flock(g, fcntl.LOCK_EX)
+        L = []
+        try:
+            for x in open(FILE_F, encoding="utf-8", errors="replace"):
+                try:
+                    L.append(json.loads(x))
+                except ValueError:
+                    pass
+        except OSError:
+            pass
+        N = f(list(L))
+        if N != L:
+            t = FILE_F + ".tmp"
+            with open(t, "w") as h:
+                h.write("".join(json.dumps(x, ensure_ascii=True) + "\n" for x in N[-FILE_MAX:]))
+                h.flush()
+                os.fsync(h.fileno())
+            os.replace(t, FILE_F)
+        return N
+
+
+def tracer(ligne):
+    ligne = {k: (v[:200] if isinstance(v, str) else v) for k, v in ligne.items() if v not in (None, "")}
+    ligne.setdefault("id", uuid.uuid4().hex[:16])
+    ligne.setdefault("t", dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+    _file(lambda L: L + [ligne])
+
+
+def traces_en_attente(n=20):
+    """Les reglages d'abord : une rafale de tentatives SSH ne retarde jamais la trace d'une modification."""
+    L = _file(lambda L: L)
+    return sorted(L, key=lambda x: x.get("type") != "reglage")[:n]
+
+
+def traces_recues(ids):
+    ids = set(ids)
+    _file(lambda L: [x for x in L if x.get("id") not in ids])
+
+
+def cles_connues():
+    """Empreinte -> nom de la cle (commentaire du fichier authorized_keys, ex. ssoul@HP-PAVILLON-OPTI)."""
+    out = {}
+    for p in ("/home/optimist/.ssh/authorized_keys", "/root/.ssh/authorized_keys"):
+        try:
+            r = subprocess.run(["ssh-keygen", "-lf", p], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for x in r.splitlines():
+            m = re.match(r"\d+ (SHA256:\S+) (.*) \(\w[\w-]*\)$", x.strip())
+            if m:
+                out[m.group(1)] = m.group(2)
+    return out
+
+
+def lignes_ssh(textes, cles):
+    """[(horodatage ISO, message sshd)] -> traces : une par connexion acceptee, une par adresse pour les refus."""
+    out, refus = [], {}
+    for t, m in textes:
+        a = re.match(r"Accepted (\S+) for (\S+) from (\S+) port \d+(?: ssh2)?(?:: \S+ (SHA256:\S+))?", m)
+        if a:
+            emp = a.group(4) or ""
+            out.append({"type": "ssh", "t": t, "methode": a.group(1), "compte": a.group(2), "ip": a.group(3),
+                        "cle": emp, "nom_cle": cles.get(emp, "cle non reconnue" if emp else "")})
+            continue
+        a = re.match(r"(?:Failed \S+ for|Invalid user|Connection (?:closed|reset) by (?:authenticating|invalid) user)\b.*? (?:from )?"
+                     r"([0-9A-Fa-f:.]+) port \d+", m)
+        if a:
+            r = refus.setdefault(a.group(1), {"type": "ssh_refus", "t": t, "ip": a.group(1), "n": 0})
+            r["n"] += 1
+            r["fin"] = t
+    return out + list(refus.values())[:10]
+
+
+def acces_ssh():
+    """Connexions SSH depuis le dernier passage (journal du systeme) -> file des traces. Lecture seule, jamais bloquant."""
+    cmd = ["journalctl", "-t", "sshd", "-t", "sshd-session", "-o", "json", "--no-pager", "--cursor-file", CURSEUR_F]
+    if not os.path.exists(CURSEUR_F):
+        cmd += ["--since", "-24h"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, errors="replace")
+    L = []
+    for x in r.stdout.splitlines()[-2000:]:
+        try:
+            j = json.loads(x)
+            t = dt.datetime.fromtimestamp(int(j["__REALTIME_TIMESTAMP"]) / 1e6).astimezone().isoformat(timespec="seconds")
+            L.append((t, str(j.get("MESSAGE") or "")))
+        except (ValueError, KeyError, TypeError):
+            continue
+    T = lignes_ssh(L, cles_connues() if any(m.startswith("Accepted") for _, m in L) else {})
+    for x in T:
+        tracer(x)
+    return len(T)
+
+
+# ---------------------------------------------------------------- v1.5 : ordre du tableau de bord
+def modifiables(marque, dec):
+    """Ce que le tableau de bord peut proposer : {cle: [min, max, pas, aide, choix ou null]} (memes bornes qu'ici, une seule source)."""
+    out = {}
+    if marque not in REGLAGES:
+        return out
+    sysv = systeme_v(marque, dec)
+    for cle, r in REGLAGES[marque].items():
+        b = bornes(marque, cle, sysv)
+        if b and valeur_actuelle(dec, cle) is not None:
+            out[cle] = [b[0], b[1], b[2], r[-1], valeur_actuelle(dec, "choix_" + cle)]
+    return out
+
+
+def coherent(dec, cle, v):
+    """Tensions batterie dans le bon ordre apres modification. Renvoie un motif de refus, ou ''."""
+    if not cle.endswith("_v"):
+        return ""
+    x = {k: valeur_actuelle(dec, k) for k in ("batterie_coupure_v", "batterie_retour_reseau_v", "batterie_retour_decharge_v",
+                                              "batterie_floating_v", "batterie_absorption_v")}
+    x[cle] = v
+    for bas, haut, strict in (("batterie_coupure_v", "batterie_retour_reseau_v", True), ("batterie_coupure_v", "batterie_retour_decharge_v", True),
+                              ("batterie_coupure_v", "batterie_floating_v", True), ("batterie_floating_v", "batterie_absorption_v", False)):
+        if cle in (bas, haut) and x.get(bas) and x.get(haut) and (x[bas] > x[haut] or (strict and x[bas] == x[haut])):
+            return "%s (%s V) doit rester %s %s (%s V)" % (bas, x[bas], "sous" if strict else "au plus egal a", haut, x[haut])
+    return ""
+
+
+def recevoir_ordre(o):
+    """Appele par mpp_collect avec la reponse du tableau de bord. Ecrit l'ordre et lance l'execution a part (le releve se termine d'abord)."""
+    if not isinstance(o, dict) or not re.fullmatch(r"[0-9a-f]{16,40}", str(o.get("id") or "")) or o.get("action") not in ("modifier", "lire"):
+        return "ordre=refuse(format)"
+    if o["id"] in (fc.lire_json(FAITS_F, []) or []):
+        return "ordre=deja_pris"
+    fc.ecrire_json(ORDRE_F, o)
+    subprocess.run(["systemd-run", "--collect", "--quiet", "--unit=opti-reglage", "--property=RuntimeMaxSec=300",
+                    sys.executable or "/usr/bin/python3", os.path.abspath(__file__), "--distant"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)   # attendu : sinon tue a la fin du releve
+    return "ordre=recu"
+
+
+def poster(corps):
+    cfg = fc.lire_envoi()
+    if not cfg.get("direct_url") or not cfg.get("direct_jeton"):
+        return False
+    d = dict(corps, code=fc.CODE, mode="reglage", horodatage=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+    try:
+        req = urllib.request.Request(cfg["direct_url"], data=json.dumps({"jeton": cfg["direct_jeton"], "direct": d}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        return json.loads(urllib.request.urlopen(req, timeout=25).read().decode("utf-8")).get("status") == "ok"
+    except Exception:
+        return False
+
+
+def envoyer_traces(lus=None):
+    """Envoi immediat ; en cas d'echec les traces restent en file et partent avec le prochain releve complet."""
+    T = traces_en_attente()
+    corps = {"acces": T}
+    if lus:
+        corps["reglages"] = lus
+    for essai_n in range(2):
+        if poster(corps):
+            traces_recues([x["id"] for x in T])
+            return True
+        time.sleep(5)
+    return False
+
+
+def tout_relire():
+    lus, (conv, unites) = {}, convertisseurs()
+    for nom, port, marque in conv:
+        if marque not in REGLAGES:
+            continue
+        try:
+            _, dec = lire(marque, port, (unites.get(port) or [1])[0])
+        except OSError:
+            continue
+        if dec:
+            lus[nom] = {"marque": marque, "horodatage": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "reglages": dec, "modifiables": modifiables(marque, dec)}
+    return lus
+
+
+def distant():
+    """v1.5 : execute l'ordre en attente, une seule fois, puis rend compte."""
+    global PARAMS
+    o = fc.lire_json(ORDRE_F, None)
+    if not o:
+        sortir("aucun ordre en attente", 0)
+    site, faits = code_site(), fc.lire_json(FAITS_F, []) or []
+    if o.get("id") in faits:
+        sortir("ordre deja pris", 0)
+    fc.ecrire_json(FAITS_F, (faits + [o["id"]])[-50:])          # AVANT d'agir : jamais deux fois, meme apres une coupure
+    try:
+        os.remove(ORDRE_F)
+    except OSError:
+        pass
+    motif, code = "", 0
+    PARAMS = {"id": o["id"]}
+    try:
+        try:
+            fin = dt.datetime.fromisoformat(str(o.get("expire")).replace("Z", "+00:00"))
+        except ValueError:
+            fin = None
+        if fin is None or not fc.horloge_ok() or dt.datetime.now(dt.timezone.utc) > fin:
+            sortir("ordre expire ou heure du boitier non verifiee : rien n'a ete ecrit")
+        if o["action"] == "modifier":
+            PARAMS.update({"--ordre": o.get("ordre"), "--conv": o.get("conv"), "--reglage": o.get("reglage"),
+                           "--valeur": str(o.get("valeur")), "--qui": o.get("qui"), "--pourquoi": o.get("pourquoi"),
+                           "--urgence": o.get("urgence") or None, "confirme": o.get("confirme"), "attendu": o.get("attendu")})
+            modifier()
+    except SystemExit as e:
+        code = e.code or 0
+        motif = DERNIER
+    except Exception as e:
+        code, motif = 1, "erreur %s" % type(e).__name__
+    if o["action"] == "modifier" and not TRACE:                 # arrete avant toute ecriture
+        tracer({"type": "reglage", "ordre": o["id"], "conv": o.get("conv"), "reglage": o.get("reglage"), "demande": o.get("valeur"),
+                "avant": o.get("attendu"), "resultat": "inchange" if code == 0 else ("erreur" if motif.startswith("erreur") else "refuse"),
+                "texte": motif, "qui": o.get("qui"), "pourquoi": o.get("pourquoi"), "voie": "tableau de bord", "version": VERSION})
+    lus = {}
+    try:
+        g = verrou()
+        try:
+            lus = tout_relire()
+        finally:
+            g.close()
+    except SystemExit:
+        pass
+    if o["action"] == "lire":
+        tracer({"type": "lecture", "ordre": o["id"], "resultat": "fait" if lus else "refuse", "qui": o.get("qui"),
+                "texte": "%d convertisseur(s) relu(s)" % len(lus) if lus else (motif or "aucune lecture")})
+    print("compte rendu", "envoye" if envoyer_traces(lus) else "en attente (partira avec le prochain releve)")
 
 
 def derniere_valeur_avant(conv, cle):
@@ -237,6 +489,9 @@ def derniere_valeur_avant(conv, cle):
 
 
 def arg(nom, defaut=None):
+    if PARAMS is not None:                                       # v1.5 : ordre du tableau de bord
+        x = PARAMS.get(nom)
+        return defaut if x is None else x
     if nom in sys.argv:
         i = sys.argv.index(nom)
         return sys.argv[i + 1] if i + 1 < len(sys.argv) else defaut
@@ -273,7 +528,7 @@ def modifier():
         sortir("--qui et --pourquoi obligatoires (journal)")
     h = dt.datetime.now().hour
     urgence = arg("--urgence")
-    if not (6 <= h < 13) and not urgence:
+    if not (6 <= h < 13) and not (urgence and str(urgence).strip()):
         sortir("modification le matin seulement (06h-13h) ; sinon --urgence \"raison\"")
     nom, cle = arg("--conv"), arg("--reglage")
     conv, unites = convertisseurs()
@@ -301,13 +556,20 @@ def modifier():
             if valeur is None:
                 sortir("--valeur obligatoire (ou --retour)")
         cmd, v = preparer(marque, cle, valeur, sysv)
+        att = (PARAMS or {}).get("attendu")                      # v1.5 : la valeur vue par l'administrateur doit etre encore la bonne
+        if PARAMS is not None and (v_avant is None or att is None or abs(float(v_avant) - float(att)) > 0.051):
+            sortir("la valeur a change depuis l'affichage (%s vu, %s lu) : rien n'a ete ecrit" % (att, v_avant))
+        motif = coherent(avant, cle, v)                          # v1.5
+        if motif:
+            sortir("reglages incoherents : " + motif)
         choix = valeur_actuelle(avant, "choix_" + cle)           # v1.1
         if choix and v not in choix:
             sortir("valeur %s non proposee par le convertisseur. Choix : %s" % (v, ", ".join(str(x) for x in choix)))
         if v_avant is not None and abs(float(v_avant) - float(v)) < 0.001:
             sortir("%s vaut deja %s : rien a faire" % (cle, v), 0)
         print("Site %s, %s (%s) : %s  %s -> %s   commande %s" % (site, nom, marque, cle, v_avant, v, cmd))
-        if input("Retapez le code du site pour confirmer : ").strip().upper() != str(site).upper():
+        confirme = PARAMS.get("confirme") if PARAMS is not None else input("Retapez le code du site pour confirmer : ")
+        if str(confirme or "").strip().upper() != str(site).upper():
             sortir("confirmation differente : rien n'est ecrit")
         if marque == "MPP":
             fd = mp.ouvrir(port)
@@ -343,6 +605,8 @@ def modifier():
         sys.exit(0 if verifie else 2)
     finally:
         g.close()
+        if PARAMS is None and TRACE:                             # v1.5 : modification a la console : trace envoyee aussi
+            envoyer_traces()
 
 
 def essai():
@@ -359,6 +623,12 @@ def essai():
         except SystemExit:
             continue
         raise AssertionError("aurait du etre refuse : %s" % (mauvais,))
+    d48 = {"batterie_coupure_v": {"valeur": 48.0}, "batterie_floating_v": {"valeur": 54.0}, "batterie_absorption_v": {"valeur": 56.0}}   # v1.5
+    assert coherent(d48, "batterie_floating_v", 57.0) and not coherent(d48, "batterie_floating_v", 56.0)
+    assert coherent(d48, "batterie_absorption_v", 53.0) and not coherent(d48, "charge_max_reseau_a", 10)
+    L = lignes_ssh([("T", "Accepted publickey for root from ::1 port 36284 ssh2: ED25519 SHA256:abc/W0"), ("T", "Failed password for x from 1.2.3.4 port 5 ssh2"),
+                    ("T", "Invalid user a from 1.2.3.4 port 6"), ("T", "Connection closed by ::1 port 41152")], {"SHA256:abc/W0": "pc"})
+    assert [x["type"] for x in L] == ["ssh", "ssh_refus"] and L[0]["nom_cle"] == "pc" and L[1]["n"] == 2, L
     req = bytes([1, 6, 0xE2, 0x0F, 0, 3])
     assert len(req + fc.crc16(req)) == 8
     print("essai %s OK" % VERSION)
@@ -367,6 +637,8 @@ def essai():
 if __name__ == "__main__":
     if "--essai" in sys.argv:
         essai()
+    elif "--distant" in sys.argv:
+        distant()
     elif "--lister" in sys.argv:
         lister()
     elif "--conv" in sys.argv:
