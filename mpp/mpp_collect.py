@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+v1.9c (28/12/2026, banc OPTI-012) : liaison sure (mpp_probe v1.3) : un adaptateur USB decale d'un paquet de 32 octets est resynchronise
+  tout seul ; le nombre de resynchronisations part avec la sante (sante.resync). Avant : « convertisseur absent » a tort (M 20h42-20h56).
 v1.9b (28/12/2026, banc OPTI-012, M 20h34) : le SRNE refuse un bloc de 32 registres a partir de 0xE000 (il en accepte 16, M 20/11,
   24/11, 26/11 et 02/12) : reglages lus par blocs de 16. Avant, les tensions batterie du SRNE n'etaient jamais lues.
 v1.9a (28/12/2026, GO S.S. 18h41 : la regle « le boitier lit seulement » est remplacee ; etape 1 = LIRE LES REGLAGES) :
@@ -219,7 +221,9 @@ except ImportError:
     rd = None
 REGLAGES_LUS = {}                  # v1.9a : {nom: reglages lus dans ce cycle}
 
-VERSION = "mpp 1.9b"
+if hasattr(mp, "securiser"):       # v1.9c : lecture Modbus qui se resynchronise (mpp_probe v1.3)
+    mp.securiser(fc)
+VERSION = "mpp 1.9c"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -2058,6 +2062,8 @@ def cycle(t0, force=False, envoyer=True):
             h["disque"] = s["disque_libre_pct"] < 10
             evs.append({"type": "disque_presque_plein", "libre_pct": s["disque_libre_pct"], "etat": "oui" if h["disque"] else "non"})
         rec["sante"] = s
+        if getattr(mp, "RESYNC_TOT", None):               # v1.9c
+            s["resync"] = dict(mp.RESYNC_TOT)
         if REGLAGES_LUS:                                  # v1.9a : reglages des convertisseurs (lus a l'heure, envoyes avec la sante)
             s["reglages"] = dict(REGLAGES_LUS)
         try:                                              # v1.8 : reglages standard verifies a chaque releve complet (1 lecture)

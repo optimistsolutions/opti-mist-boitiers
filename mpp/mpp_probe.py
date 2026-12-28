@@ -84,7 +84,7 @@ def ouvrir(port):
     return fd
 
 
-def demander(fd, port, q, attente=2.5):
+def _demander(fd, port, q, attente=2.5):
     t = trame(q)
     if "hidraw" in port:                       # USB : morceaux de 8 octets
         for i in range(0, len(t), 8):
@@ -108,6 +108,96 @@ def demander(fd, port, q, attente=2.5):
     texte = corps[:-2] if len(corps) > 2 else corps
     crc_ok = len(corps) > 2 and crc_xmodem(corps[:-2]) == corps[-2:]
     return texte.decode("ascii", "replace"), crc_ok
+
+
+# v1.3 (28/12/2026, banc OPTI-012, M 20h54-20h57) : LIAISON SURE. Certains adaptateurs USB livrent par paquets de 32 octets ; apres un
+# nombre IMPAIR de paquets, la connexion suivante perd le premier paquet de chaque reponse (fin de trame recue seule, ou rien si la
+# reponse tient en un paquet). Remede, en LECTURE SEULE : une question courte (1 paquet) pour revenir a un compte pair, puis fermer et
+# rouvrir le port. 3 essais au plus par prise tant qu'aucune reponse n'est revenue (un appareil absent ne ralentit pas le releve).
+RESYNC, RESYNC_TOT = {}, {}
+
+
+def rouvrir(fd, ouvre):
+    """Ferme vraiment le port puis le rouvre SOUS LE MEME numero : les appelants gardent leur fd."""
+    os.close(fd)
+    time.sleep(0.2)
+    n = ouvre()
+    if n != fd:
+        os.dup2(n, fd)
+        os.close(n)
+
+
+def demander(fd, port, q, attente=2.5):
+    r = _demander(fd, port, q, attente)
+    if "hidraw" in port or not q.startswith("Q"):          # jamais de repetition d'une commande de reglage
+        return r
+    while not (r[0] or "").startswith("(") and RESYNC.get(port, 0) < 3:
+        RESYNC[port] = RESYNC.get(port, 0) + 1
+        RESYNC_TOT[port] = RESYNC_TOT.get(port, 0) + 1
+        for _ in range(2 - RESYNC[port] % 2):              # 1, 2 puis 1 question(s) de 1 paquet : le compte devient forcement pair
+            _demander(fd, port, "QMOD", 0.6)
+        try:
+            rouvrir(fd, lambda: ouvrir(port))
+        except OSError:
+            return r
+        time.sleep(0.3)
+        r = _demander(fd, port, q, attente)
+    if (r[0] or "").startswith("("):
+        RESYNC[port] = 0
+    return r
+
+
+def securiser(fc):
+    """Remplace fc.lire (Modbus, fonction 03) par une lecture qui se resynchronise. Sans effet si la liaison est saine."""
+    if getattr(fc, "_lire_brut", None):
+        return
+    fc._lire_brut = fc.lire
+
+    def une(fd, adr, a, n, attente):
+        q = bytes([adr, 3, a >> 8, a & 0xFF, 0, n])
+        q += fc.crc16(q)
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        os.write(fd, q)
+        ent, b, fin, vu = bytes([adr, 3, 2 * n]), b"", time.time() + attente, None
+        while time.time() < fin:
+            if select.select([fd], [], [], 0.05)[0]:
+                try:
+                    x = os.read(fd, 256)
+                except BlockingIOError:
+                    x = b""
+                if x:
+                    b, vu = b + x, time.time()
+            i = b.find(ent)
+            if i >= 0 and len(b) >= i + 5 + 2 * n:
+                t = b[i:i + 3 + 2 * n]
+                if fc.crc16(t) == b[i + 3 + 2 * n:i + 5 + 2 * n]:
+                    return [int.from_bytes(t[3 + 2 * k:5 + 2 * k], "big") for k in range(n)], ""
+            i = b.find(bytes([adr, 0x83]))
+            if i >= 0 and len(b) >= i + 5 and fc.crc16(b[i:i + 3]) == b[i + 3:i + 5]:
+                return None, "exception"                   # l'appareil repond : registre refuse, liaison saine
+            if vu and time.time() - vu > 0.4:
+                break
+        return None, "perdu"
+
+    def lire(fd, addr, n=16, essais=4, esclave=None):
+        adr, port = (fc.SLAVE if esclave is None else esclave), fc.PORT
+        for k in range(max(essais, 1)):
+            r, e = une(fd, adr, addr, n, 1.2)
+            while e == "perdu" and RESYNC.get(port, 0) < 3:
+                RESYNC[port] = RESYNC.get(port, 0) + 1
+                RESYNC_TOT[port] = RESYNC_TOT.get(port, 0) + 1
+                for _ in range(2 - RESYNC[port] % 2):      # 1, 2 puis 1 lecture(s) de 7 octets (1 paquet)
+                    une(fd, adr, addr, 1, 0.5)
+                rouvrir(fd, fc.ouvrir)
+                time.sleep(0.2)
+                r, e = une(fd, adr, addr, n, 1.2)
+            if e != "perdu":
+                RESYNC[port] = 0
+            if r is not None or e == "exception":
+                return r
+            time.sleep(0.3)
+        return None
+    fc.lire = lire
 
 
 def decoder_qpigs(t):

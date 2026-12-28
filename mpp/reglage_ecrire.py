@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - MODIFIER UN REGLAGE d'un convertisseur (etape 2, decision S.S. du 28/12/2026)
-reglage_ecrire v1.2 du 28/12/2026 (v1.2 : banc SRNE, M 20h42 : ecriture acceptee mais relecture muette juste apres ;
+reglage_ecrire v1.3 du 28/12/2026 (v1.3 : liaison sure de mpp_probe v1.3 ; la liaison est verifiee par une lecture JUSTE AVANT
+l'ecriture, sur la meme connexion ; seule la relecture decide de « fait » ; v1.2 : banc SRNE, M 20h42 : ecriture acceptee mais relecture muette juste apres ;
 relecture repetee pendant 30 s au plus, et --retour possible aussi apres un resultat « non_verifie » ; v1.1 : SRNE lu par blocs de 16 ; MPP : un courant de charge hors de la liste donnee par
 le convertisseur est refuse ; v1.0 : ecriture et retour prouves au banc sur MPP 5 kVA, M 20h18-20h21). BANC D'ABORD : aucun site client avant validation au banc.
 
@@ -33,7 +34,8 @@ import felicity_collect as fc      # liaison Modbus 9600, CRC, dossiers
 import mpp_probe as mp             # trame PI30, liaison 2400
 import reglages_dec as rd          # decodage (lecture avant / apres)
 
-VERSION = "reglage_ecrire 1.2"
+VERSION = "reglage_ecrire 1.3"
+mp.securiser(fc)
 ORDRE = "MODIFIER MAINTENANT"
 JOURNAL = os.path.join(fc.DATA, "reglages_journal.jsonl")
 
@@ -130,6 +132,8 @@ def ecrire_srne(port, adr, reg, val):
     fd = fc.ouvrir()
     time.sleep(0.3)
     try:
+        if fc.lire(fd, reg, 1, essais=3, esclave=adr) is None:      # v1.3 : liaison prouvee avant d'ecrire
+            return False, "liaison non sure : rien n'a ete ecrit"
         req = bytes([adr, 6, reg >> 8, reg & 0xFF, (val >> 8) & 0xFF, val & 0xFF])
         req += fc.crc16(req)
         import select, termios
@@ -300,6 +304,8 @@ def modifier():
             fd = mp.ouvrir(port)
             time.sleep(0.3)
             try:
+                if not (mp.demander(fd, port, "QMOD")[0] or "").startswith("("):   # v1.3
+                    sortir("liaison non sure : rien n'a ete ecrit")
                 rep, ok = mp.demander(fd, port, cmd)
             finally:
                 os.close(fd)
@@ -311,11 +317,11 @@ def modifier():
         while True:                                             # v1.2 : le SRNE peut rester muet apres une ecriture
             _, apres = lire(marque, port, adr)
             v_apres = valeur_actuelle(apres, cle)
-            if (v_apres is not None and abs(float(v_apres) - float(v)) < 0.051) or not ok_ecr or time.time() > fin:
+            if (v_apres is not None and abs(float(v_apres) - float(v)) < 0.051) or "non sure" in texte or time.time() > fin:
                 break
             time.sleep(3)
-        verifie = ok_ecr and v_apres is not None and abs(float(v_apres) - float(v)) < 0.051
-        resultat = "fait" if verifie else ("refuse" if not ok_ecr else "non_verifie")
+        verifie = v_apres is not None and abs(float(v_apres) - float(v)) < 0.051
+        resultat = "fait" if verifie else ("refuse" if (not ok_ecr and v_apres is not None) or "non sure" in texte else "non_verifie")
         journal({"horodatage": dt.datetime.now().isoformat(timespec="seconds"), "site": site, "conv": nom,
                  "marque": marque, "reglage": cle, "avant": v_avant, "demande": v, "apres": v_apres,
                  "commande": cmd if marque == "MPP" else ["%04X" % cmd[0], cmd[1]], "reponse": texte,
