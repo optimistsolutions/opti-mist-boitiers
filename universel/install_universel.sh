@@ -69,7 +69,7 @@ EOC
   echo "envoi.conf cree pour $CODE (url et jeton a coller depuis le coffre)"
 fi
 
-for f in mpp_collect.py mpp_probe.py felicity_collect.py; do install -m 755 "$ICI/$f" /opt/opti061/$f; done
+for f in mpp_collect.py mpp_probe.py felicity_collect.py reglages_dec.py reglage_ecrire.py; do [ -f "$ICI/$f" ] || continue; install -m 755 "$ICI/$f" /opt/opti061/$f; done
 
 # un seul lecteur sur les cables : l'ancien releve Felicity est arrete (garde pour le retour arriere)
 systemctl disable --now opti061-felicity.timer 2>/dev/null || true
