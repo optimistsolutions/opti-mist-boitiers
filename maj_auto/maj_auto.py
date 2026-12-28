@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.3 du 22/12/2026, GO S.S. 22/12 20h30, audit des boitiers : CONTROLE DE
+OPTI-MIST SOLUTIONS - Mise a jour automatique des boitiers (v1.4 du 28/12/2026, passation reglages : les fichiers reglages_dec.py et
+reglage_ecrire.py deviennent approuvables sur les boitiers DEJA POSES sans toucher a leur maj.conf (COMPLEMENTS) ; v1.3 du 22/12/2026, GO S.S. 22/12 20h30, audit des boitiers : CONTROLE DE
 SANTE apres installation - le test « --test » valide du code qui tourne, pas des chiffres justes ; apres un test OK, le verificateur attend
 le premier vrai releve de la nouvelle version (7 min au plus) et le compare au dernier releve d'avant : statut OK, convertisseurs lus et
 champs renseignes au moins egaux (80 % des champs). Sinon, ou sans releve : RETOUR AUTOMATIQUE a la version precedente, signale au tableau
@@ -42,9 +43,11 @@ import tempfile
 import time
 import urllib.request
 
-VERSION = "1.3 (22/12/2026)"
+VERSION = "1.4 (28/12/2026)"
 CONF = "/etc/opti-maj/maj.conf"
 JOURNAL = "/var/lib/opti-maj/journal.log"
+# v1.4 : composants ajoutes d'office quand le lecteur universel est declare (installes seulement si leur empreinte est approuvee)
+COMPLEMENTS = {"reglages_dec.py": "%(py)s %(d)s/reglages_dec.py >/dev/null", "reglage_ecrire.py": "%(py)s %(d)s/reglage_ecrire.py --essai >/dev/null 2>&1"}
 
 
 def log(msg):
@@ -83,6 +86,10 @@ def lire_conf():
     for s in c.sections():
         if s.startswith("composant:"):
             comps[s.split(":", 1)[1]] = dict(c[s])
+    if "mpp_collect.py" in comps:                         # v1.4 : a cote du lecteur universel
+        d = os.path.dirname(comps["mpp_collect.py"].get("chemin", "")) or "/opt/opti061"
+        for n, t in COMPLEMENTS.items():
+            comps.setdefault(n, {"source": "mpp/" + n, "chemin": os.path.join(d, n), "test": t % {"py": "/usr/bin/python3", "d": d}})
     return {"code": g.get("code"), "depot_url": g.get("depot_url").rstrip("/"),
             "direct_url": src.get("direct_url", ""), "direct_jeton": src.get("direct_jeton", ""), "composants": comps}
 
