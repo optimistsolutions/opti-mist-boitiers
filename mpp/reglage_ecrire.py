@@ -2,7 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - MODIFIER UN REGLAGE d'un convertisseur (etape 2, decision S.S. du 28/12/2026)
-reglage_ecrire v1.0 du 28/12/2026. BANC D'ABORD : aucun site client avant validation au banc.
+reglage_ecrire v1.4 du 28/12/2026 (v1.4 : banc SRNE, M 21h14 : commande ignoree car envoyee aussitot apres la lecture de controle ;
+0,5 s de silence avant d'ecrire, et une seule repetition si la relecture montre l'ancienne valeur ; v1.3 : liaison sure de mpp_probe v1.3 ; la liaison est verifiee par une lecture JUSTE AVANT
+l'ecriture, sur la meme connexion ; seule la relecture decide de « fait » ; v1.2 : banc SRNE, M 20h42 : ecriture acceptee mais relecture muette juste apres ;
+relecture repetee pendant 30 s au plus, et --retour possible aussi apres un resultat « non_verifie » ; v1.1 : SRNE lu par blocs de 16 ; MPP : un courant de charge hors de la liste donnee par
+le convertisseur est refuse ; v1.0 : ecriture et retour prouves au banc sur MPP 5 kVA, M 20h18-20h21). BANC D'ABORD : aucun site client avant validation au banc.
 
 Ce programme n'est JAMAIS lance tout seul (aucun minuteur, aucune commande a distance automatique). Il est lance a la
 main, en root, par un administrateur (S.S. ou Raphaele) connecte au boitier en SSH par sa cle.
@@ -31,7 +35,8 @@ import felicity_collect as fc      # liaison Modbus 9600, CRC, dossiers
 import mpp_probe as mp             # trame PI30, liaison 2400
 import reglages_dec as rd          # decodage (lecture avant / apres)
 
-VERSION = "reglage_ecrire 1.0"
+VERSION = "reglage_ecrire 1.4"
+mp.securiser(fc)
 ORDRE = "MODIFIER MAINTENANT"
 JOURNAL = os.path.join(fc.DATA, "reglages_journal.jsonl")
 
@@ -49,8 +54,7 @@ REGLAGES = {
         "charge_max_totale_a": ("MNCHGC", "%03d", 10, 120, 1, "A : courant de charge total (valeur proposee par QMCHGCR)"),
     },
     "SRNE": {   # (registre, echelle, min, max, pas, base_12v, libelle) ; ecriture fonction 06, un registre a la fois
-        "priorite_sortie": (0xE204, 1, 0, 2, 1, False, "0 solaire d'abord, 1 reseau d'abord, 2 SBU"),
-        "priorite_charge": (0xE20F, 1, 0, 3, 1, False, "0 solaire d'abord, 1 reseau d'abord, 2 hybride, 3 solaire seul"),
+        # v1.1 : priorites (E204, E20F) retirees : leur sens n'est pas confirme a l'ecran du SRNE HYP du banc (M 28/12)
         "charge_max_reseau_a": (0xE205, 10, 0, 100, 1, False, "A : courant de charge reseau"),
         "batterie_coupure_v": (0xE00D, 10, 40.0, 48.0, 0.1, True, "V : coupure batterie (decharge)"),
         "batterie_retour_decharge_v": (0xE00B, 10, 44.0, 54.0, 0.1, True, "V : retour apres coupure"),
@@ -58,7 +62,7 @@ REGLAGES = {
         "batterie_floating_v": (0xE009, 10, 48.0, 58.4, 0.1, True, "V : floating"),
     },
 }
-SRNE_BLOCS = ((0xE000, 32), (0xE200, 32))
+SRNE_BLOCS = ((0xE000, 16), (0xE200, 16))        # 16 au plus : 32 refuse par le SRNE du banc (M 28/12)
 
 
 def sortir(msg, code=1):
@@ -124,29 +128,39 @@ def lire_srne(port, adr):
 
 
 def ecrire_srne(port, adr, reg, val):
-    """Fonction 06 (un registre). Renvoie (ok, texte)."""
+    """Fonction 06 (un registre). Renvoie (ok, texte). v1.4 : 2 envois au plus, le 2e seulement si la valeur n'a pas change."""
+    import select, termios
     fc.PORT = port
     fd = fc.ouvrir()
     time.sleep(0.3)
     try:
         req = bytes([adr, 6, reg >> 8, reg & 0xFF, (val >> 8) & 0xFF, val & 0xFF])
         req += fc.crc16(req)
-        import select, termios
-        termios.tcflush(fd, termios.TCIOFLUSH)
-        os.write(fd, req)
-        buf, fin = b"", time.time() + 2.0
-        while time.time() < fin:
-            if select.select([fd], [], [], 0.05)[0]:
-                try:
-                    buf += os.read(fd, 256)
-                except BlockingIOError:
-                    pass
-                i = buf.find(bytes([adr]))
-                if i >= 0 and len(buf) >= i + 5 and buf[i + 1] == 0x86:
+        for envoi in (1, 2):
+            r = fc.lire(fd, reg, 1, essais=3, esclave=adr)           # v1.3 : liaison prouvee avant d'ecrire
+            if r is None:
+                return False, "liaison non sure : rien n'a ete ecrit" if envoi == 1 else "aucune reponse"
+            if r[0] == val:
+                return True, "relu sur la meme connexion (envoi %d)" % (envoi - 1)
+            time.sleep(0.5)                                          # v1.4 : silence entre deux trames
+            termios.tcflush(fd, termios.TCIOFLUSH)
+            os.write(fd, req)
+            buf, fin = b"", time.time() + 2.0
+            while time.time() < fin:
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        buf += os.read(fd, 256)
+                    except BlockingIOError:
+                        pass
+                i = buf.find(bytes([adr, 0x86]))
+                if i >= 0 and len(buf) >= i + 5:
                     return False, "exception Modbus %02X (reglage refuse par le convertisseur)" % buf[i + 2]
-                if i >= 0 and len(buf) >= i + 8 and buf[i:i + 6] == req[:6]:
-                    return (fc.crc16(buf[i:i + 6]) == buf[i + 6:i + 8]), "echo fonction 06"
-        return False, "aucune reponse"
+                i = buf.find(req[:6])
+                if i >= 0 and len(buf) >= i + 8 and fc.crc16(buf[i:i + 6]) == buf[i + 6:i + 8]:
+                    return True, "echo fonction 06" + (" (envoi 2)" if envoi == 2 else "")
+            time.sleep(1)
+        r = fc.lire(fd, reg, 1, essais=3, esclave=adr)
+        return (True, "relu sur la meme connexion (envoi 2)") if r and r[0] == val else (False, "aucune reponse a 2 envois")
     finally:
         os.close(fd)
 
@@ -217,7 +231,7 @@ def derniere_valeur_avant(conv, cle):
     except OSError:
         return None
     for x in reversed(lignes):
-        if x.get("conv") == conv and x.get("reglage") == cle and x.get("resultat") == "fait":
+        if x.get("conv") == conv and x.get("reglage") == cle and x.get("resultat") in ("fait", "non_verifie"):
             return x.get("avant")
     return None
 
@@ -287,7 +301,10 @@ def modifier():
             if valeur is None:
                 sortir("--valeur obligatoire (ou --retour)")
         cmd, v = preparer(marque, cle, valeur, sysv)
-        if v_avant is not None and str(v_avant) == str(v):
+        choix = valeur_actuelle(avant, "choix_" + cle)           # v1.1
+        if choix and v not in choix:
+            sortir("valeur %s non proposee par le convertisseur. Choix : %s" % (v, ", ".join(str(x) for x in choix)))
+        if v_avant is not None and abs(float(v_avant) - float(v)) < 0.001:
             sortir("%s vaut deja %s : rien a faire" % (cle, v), 0)
         print("Site %s, %s (%s) : %s  %s -> %s   commande %s" % (site, nom, marque, cle, v_avant, v, cmd))
         if input("Retapez le code du site pour confirmer : ").strip().upper() != str(site).upper():
@@ -296,6 +313,9 @@ def modifier():
             fd = mp.ouvrir(port)
             time.sleep(0.3)
             try:
+                if not (mp.demander(fd, port, "QMOD")[0] or "").startswith("("):   # v1.3
+                    sortir("liaison non sure : rien n'a ete ecrit")
+                time.sleep(0.5)                                  # v1.4
                 rep, ok = mp.demander(fd, port, cmd)
             finally:
                 os.close(fd)
@@ -303,16 +323,23 @@ def modifier():
         else:
             ok_ecr, texte = ecrire_srne(port, adr, cmd[0], cmd[1])
         time.sleep(1.5)
-        _, apres = lire(marque, port, adr)
-        v_apres = valeur_actuelle(apres, cle)
-        verifie = ok_ecr and v_apres is not None and abs(float(v_apres) - float(v)) < 0.051
-        resultat = "fait" if verifie else ("refuse" if not ok_ecr else "non_verifie")
+        fin, v_apres = time.time() + 30, None
+        while True:                                             # v1.2 : le SRNE peut rester muet apres une ecriture
+            _, apres = lire(marque, port, adr)
+            v_apres = valeur_actuelle(apres, cle)
+            if (v_apres is not None and abs(float(v_apres) - float(v)) < 0.051) or "non sure" in texte or time.time() > fin:
+                break
+            time.sleep(3)
+        verifie = v_apres is not None and abs(float(v_apres) - float(v)) < 0.051
+        resultat = "fait" if verifie else ("refuse" if (not ok_ecr and v_apres is not None) or "non sure" in texte else "non_verifie")
         journal({"horodatage": dt.datetime.now().isoformat(timespec="seconds"), "site": site, "conv": nom,
                  "marque": marque, "reglage": cle, "avant": v_avant, "demande": v, "apres": v_apres,
                  "commande": cmd if marque == "MPP" else ["%04X" % cmd[0], cmd[1]], "reponse": texte,
                  "resultat": resultat, "qui": qui, "pourquoi": pourquoi, "urgence": urgence,
                  "retour": "--retour" in sys.argv, "version": VERSION})
         print("%s : %s (relu %s, %s)" % (cle, resultat.upper(), v_apres, texte))
+        if resultat == "non_verifie":
+            print("ATTENTION : la commande a ete acceptee mais n'a pas pu etre relue. Verifier l'ecran, puis --lister ; --retour remet %s." % v_avant)
         sys.exit(0 if verifie else 2)
     finally:
         g.close()
@@ -323,11 +350,10 @@ def essai():
     assert preparer("MPP", "priorite_sortie", "2", 48.0) == ("POP02", 2)
     assert preparer("MPP", "batterie_coupure_v", "44", 48.0) == ("PSDV44.0", 44.0)
     assert preparer("MPP", "batterie_coupure_v", "22", 24.0) == ("PSDV22.0", 22.0)
-    assert preparer("SRNE", "priorite_charge", "3", 48.0) == ((0xE20F, 3), 3)
     assert preparer("SRNE", "batterie_coupure_v", "44", 48.0) == ((0xE00D, 110), 44.0)
     assert preparer("SRNE", "charge_max_reseau_a", "30", 48.0) == ((0xE205, 300), 30)
     for mauvais in (("MPP", "priorite_sortie", "5", 48.0), ("MPP", "batterie_coupure_v", "39", 48.0),
-                    ("MPP", "inexistant", "1", 48.0), ("MPP", "batterie_coupure_v", "44", None)):
+                    ("MPP", "inexistant", "1", 48.0), ("MPP", "batterie_coupure_v", "44", None), ("SRNE", "priorite_charge", "3", 48.0)):
         try:
             preparer(*mauvais)
         except SystemExit:
