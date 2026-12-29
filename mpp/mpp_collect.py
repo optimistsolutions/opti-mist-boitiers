@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+v1.9e (29/12/2026, demande S.S. 00h09) : reglages des FELICITY lus chaque heure (registres 2110-215F, LECTURE SEULE, reglages_dec 1.2) ;
+  cause d'une panne du suivi des connexions gardee en clair (sante.acces_erreur). Aucune ecriture Felicity.
 v1.9d (28/12/2026, demande S.S. 21h43) : ordre de modification venu du tableau de bord (execute par reglage_ecrire 1.5, jamais ici) ;
   connexions SSH et modifications envoyees hors du boitier (sante.acces), gardees tant que le tableau de bord ne les a pas recues ;
   bornes des reglages modifiables jointes aux reglages lus. Sans reglage_ecrire 1.5 a cote : rien ne change.
@@ -231,7 +233,7 @@ REGLAGES_LUS = {}                  # v1.9a : {nom: reglages lus dans ce cycle}
 
 if hasattr(mp, "securiser"):       # v1.9c : lecture Modbus qui se resynchronise (mpp_probe v1.3)
     mp.securiser(fc)
-VERSION = "mpp 1.9d"
+VERSION = "mpp 1.9e"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -1511,7 +1513,7 @@ def memoire_du_jour(rec, etat):
     evs = []
     os.makedirs(p_data("memoire"), exist_ok=True)
     for nom, port, marque in CONVERTISSEURS:
-        if not os.path.exists(port) or marque not in ("SRNE", "MPP"):
+        if not os.path.exists(port) or marque not in ("SRNE", "MPP", "FELICITY"):
             continue
         brut = {}
         try:
@@ -1524,6 +1526,18 @@ def memoire_du_jour(rec, etat):
                     if r is not None:
                         brut["%04X" % a] = r
                     time.sleep(0.1)
+                os.close(fd)
+            elif marque == "FELICITY":                    # v1.9e
+                if not (rd and hasattr(rd, "FELICITY_BLOCS")):
+                    continue
+                fc.PORT = port
+                fd = fc.ouvrir()
+                time.sleep(0.3)
+                for a in rd.FELICITY_BLOCS:
+                    r = fc.lire(fd, a, 16, 1, 1)
+                    if r is not None:
+                        brut["%04X" % a] = list(r)
+                    time.sleep(0.05)
                 os.close(fd)
             else:
                 fd = mp.ouvrir(port)
@@ -1541,7 +1555,12 @@ def memoire_du_jour(rec, etat):
         p = p_data("memoire/%s.json" % nom)
         anc = (fc.lire_json(p, {}) or {}).get("brut") or {}
         if anc:
-            if marque == "SRNE":
+            if marque == "FELICITY":                      # v1.9e : seulement les registres dont le sens est connu
+                ch = ["%04X:%s>%s" % (int(k, 16) + i, anc[k][i], v[i]) for k, v in brut.items() if k in anc
+                      for i in range(min(len(v), len(anc[k]))) if v[i] != anc[k][i] and int(k, 16) + i in rd.FELICITY_R]
+                if ch:
+                    evs.append({"type": "reglages_modifies", "conv": nom, "changes": ch[:20]})
+            elif marque == "SRNE":
                 vieux = set(tuple(x) for x in journal_srne(anc))
                 neufs = [x for x in journal_srne(brut) if tuple(x) not in vieux]
                 if neufs:
@@ -2080,13 +2099,13 @@ def cycle(t0, force=False, envoyer=True):
             try:
                 rg.acces_ssh()
             except Exception as e:
-                s["acces_erreur"] = type(e).__name__
+                s["acces_erreur"] = ("%s %s" % (type(e).__name__, e))[:120]
             try:
                 traces = rg.traces_en_attente()
                 if traces:
                     s["acces"] = traces
             except Exception as e:
-                s["acces_erreur"] = type(e).__name__
+                s["acces_erreur"] = ("%s %s" % (type(e).__name__, e))[:120]
         try:                                              # v1.8 : reglages standard verifies a chaque releve complet (1 lecture)
             std = standard_boitier()
         except Exception as e:
