@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
+v1.9d (28/12/2026, demande S.S. 21h43) : ordre de modification venu du tableau de bord (execute par reglage_ecrire 1.5, jamais ici) ;
+  connexions SSH et modifications envoyees hors du boitier (sante.acces), gardees tant que le tableau de bord ne les a pas recues ;
+  bornes des reglages modifiables jointes aux reglages lus. Sans reglage_ecrire 1.5 a cote : rien ne change.
 v1.9c (28/12/2026, banc OPTI-012) : liaison sure (mpp_probe v1.3) : un adaptateur USB decale d'un paquet de 32 octets est resynchronise
   tout seul ; le nombre de resynchronisations part avec la sante (sante.resync). Avant : « convertisseur absent » a tort (M 20h42-20h56).
 v1.9b (28/12/2026, banc OPTI-012, M 20h34) : le SRNE refuse un bloc de 32 registres a partir de 0xE000 (il en accepte 16, M 20/11,
@@ -219,11 +222,16 @@ try:                               # v1.9a : decodage des reglages ; absent = le
     import reglages_dec as rd
 except ImportError:
     rd = None
+try:                               # v1.9d : traces des acces et ordres du tableau de bord ; absent ou ancien = sans effet
+    import reglage_ecrire as rg
+    rg = rg if hasattr(rg, "recevoir_ordre") else None
+except Exception:
+    rg = None
 REGLAGES_LUS = {}                  # v1.9a : {nom: reglages lus dans ce cycle}
 
 if hasattr(mp, "securiser"):       # v1.9c : lecture Modbus qui se resynchronise (mpp_probe v1.3)
     mp.securiser(fc)
-VERSION = "mpp 1.9c"
+VERSION = "mpp 1.9d"
 SRNE = [("batterie_soc_pct", 0x0100, False, 1), ("batterie_tension_v", 0x0101, False, 10),
         ("batterie_courant_a", 0x0102, True, 10), ("pv1_tension_v", 0x0107, False, 10),
         ("pv1_courant_a", 0x0108, False, 10), ("pv1_puissance_w", 0x0109, False, 1),
@@ -1554,6 +1562,7 @@ def memoire_du_jour(rec, etat):
             dec, inconnus = rd.decoder(marque, brut) if rd else ({}, ["reglages_dec.py absent"])
             REGLAGES_LUS[nom] = {"marque": marque, "horodatage": rec["horodatage"], "reglages": dec,
                                  "non_reconnus": inconnus, "brut": brut,
+                                 "modifiables": rg.modifiables(marque, dec) if rg else {},   # v1.9d
                                  "empreinte": "%08x" % (zlib.crc32(json.dumps(brut, sort_keys=True).encode()) & 0xffffffff)}
         except Exception as e:
             REGLAGES_LUS[nom] = {"marque": marque, "erreur": type(e).__name__}
@@ -2066,6 +2075,18 @@ def cycle(t0, force=False, envoyer=True):
             s["resync"] = dict(mp.RESYNC_TOT)
         if REGLAGES_LUS:                                  # v1.9a : reglages des convertisseurs (lus a l'heure, envoyes avec la sante)
             s["reglages"] = dict(REGLAGES_LUS)
+        traces = []
+        if rg and envoyer:                                # v1.9d : qui s'est connecte, qui a modifie quoi (jamais bloquant)
+            try:
+                rg.acces_ssh()
+            except Exception as e:
+                s["acces_erreur"] = type(e).__name__
+            try:
+                traces = rg.traces_en_attente()
+                if traces:
+                    s["acces"] = traces
+            except Exception as e:
+                s["acces_erreur"] = type(e).__name__
         try:                                              # v1.8 : reglages standard verifies a chaque releve complet (1 lecture)
             std = standard_boitier()
         except Exception as e:
@@ -2138,6 +2159,14 @@ def cycle(t0, force=False, envoyer=True):
             try:                                          # v1.7b : une erreur d'envoi ne tue jamais le cycle
                 rec["direct"] = fc.envoyer_direct(rec)
                 accuser_evenements()
+                if rg and rec["direct"] == "direct=ok":   # v1.9d
+                    try:
+                        if traces and fc.REPONSE_DIRECT.get("acces_recus"):
+                            rg.traces_recues(fc.REPONSE_DIRECT["acces_recus"])
+                        if fc.REPONSE_DIRECT.get("ordre"):
+                            rec["ordre"] = rg.recevoir_ordre(fc.REPONSE_DIRECT["ordre"])
+                    except Exception as e:
+                        rec["ordre"] = "ordre=erreur(%s)" % type(e).__name__
                 try:                                      # v1.8b : reglages a distance (reponse du tableau de bord)
                     x = appliquer_reglages(fc.REPONSE_DIRECT.get("reglages"))
                     if x:
