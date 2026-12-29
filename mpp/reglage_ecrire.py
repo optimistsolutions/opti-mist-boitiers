@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - MODIFIER UN REGLAGE d'un convertisseur (etape 2, decision S.S. du 28/12/2026)
-reglage_ecrire v1.5 du 28/12/2026 (v1.5, demande S.S. 21h43 : ordre donne depuis le tableau de bord par un administrateur identifie,
+reglage_ecrire v1.6 du 29/12/2026 (v1.6 : connexions SSH enfin tracees — journalctl 257 du boitier refuse --since avec --cursor-file, et
+l'erreur passait inapercue (M OPTI-012 29/12, aucune ligne recue) ; relecture des Felicity a la demande ; v1.5, demande S.S. 21h43 : ordre donne depuis le tableau de bord par un administrateur identifie,
 venu chercher par le boitier (aucune connexion entrante), memes garde-fous ; un ordre n'est execute qu'une fois et expire ; refus si la
 valeur a change depuis l'affichage ou si l'ensemble des tensions devient incoherent ; trace de chaque modification et de chaque
 connexion SSH gardee puis envoyee hors du boitier ; v1.4 : banc SRNE, M 21h14 : commande ignoree car envoyee aussitot apres la lecture de controle ;
@@ -38,7 +39,7 @@ import felicity_collect as fc      # liaison Modbus 9600, CRC, dossiers
 import mpp_probe as mp             # trame PI30, liaison 2400
 import reglages_dec as rd          # decodage (lecture avant / apres)
 
-VERSION = "reglage_ecrire 1.5"
+VERSION = "reglage_ecrire 1.6"
 mp.securiser(fc)
 ORDRE = "MODIFIER MAINTENANT"
 JOURNAL = os.path.join(fc.DATA, "reglages_journal.jsonl")
@@ -325,13 +326,19 @@ def lignes_ssh(textes, cles):
 def acces_ssh():
     """Connexions SSH depuis le dernier passage (journal du systeme) -> file des traces. Lecture seule, jamais bloquant."""
     cmd = ["journalctl", "-t", "sshd", "-t", "sshd-session", "-o", "json", "--no-pager", "--cursor-file", CURSEUR_F]
-    if not os.path.exists(CURSEUR_F):
-        cmd += ["--since", "-24h"]
+    debut = None
+    if not os.path.exists(CURSEUR_F):                            # 1er passage : les 500 dernieres lignes, 24 h au plus
+        cmd += ["-n", "500"]
+        debut = time.time() - 86400
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=10, errors="replace")
+    if r.returncode:
+        raise OSError("journalctl code %d : %s" % (r.returncode, r.stderr.strip()[:80]))
     L = []
     for x in r.stdout.splitlines()[-2000:]:
         try:
             j = json.loads(x)
+            if debut and int(j["__REALTIME_TIMESTAMP"]) / 1e6 < debut:
+                continue
             t = dt.datetime.fromtimestamp(int(j["__REALTIME_TIMESTAMP"]) / 1e6).astimezone().isoformat(timespec="seconds")
             L.append((t, str(j.get("MESSAGE") or "")))
         except (ValueError, KeyError, TypeError):
@@ -413,7 +420,7 @@ def envoyer_traces(lus=None):
 def tout_relire():
     lus, (conv, unites) = {}, convertisseurs()
     for nom, port, marque in conv:
-        if marque not in REGLAGES:
+        if marque not in REGLAGES and marque != "FELICITY":
             continue
         try:
             _, dec = lire(marque, port, (unites.get(port) or [1])[0])
@@ -498,8 +505,25 @@ def arg(nom, defaut=None):
     return defaut
 
 
+def lire_felicity(port):
+    """v1.6 : registres 2110-215F, fonction 03 (lecture seule), esclave 1. Aucune ecriture Felicity n'existe dans ce programme."""
+    fc.PORT = port
+    fd = fc.ouvrir()
+    try:
+        time.sleep(0.3)
+        out = {}
+        for a in rd.FELICITY_BLOCS:
+            r = fc.lire(fd, a, 16, 2, 1)
+            if r:
+                out["%04X" % a] = list(r)
+            time.sleep(0.05)
+        return out
+    finally:
+        os.close(fd)
+
+
 def lire(marque, port, adr):
-    brut = lire_mpp(port) if marque == "MPP" else lire_srne(port, adr)
+    brut = lire_mpp(port) if marque == "MPP" else lire_felicity(port) if marque == "FELICITY" else lire_srne(port, adr)
     dec, _ = rd.decoder(marque, brut)
     return brut, dec
 

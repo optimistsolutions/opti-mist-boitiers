@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Lecture des REGLAGES des convertisseurs (etape 1, decision S.S. du 28/12/2026)
-reglages_dec v1.1 du 28/12/2026 (v1.1 : egalisation QBEQI ; SRNE HYP du banc compare a l'ecran, M 20h34 : E001 = charge totale
+reglages_dec v1.2 du 29/12/2026 (v1.2, demande S.S. 29/12 00h09 : FELICITY IVEM, registres 2110-215F en lecture seule ; carte publique
+github.com/daoudeddy/fsolar_esphome (IVEM6048-II), coherente avec les registres releves le 22/12 sur OPTI-108, 111 et 112 (M) mais pas
+encore comparee a l'ecran : chaque valeur est « a_verifier » ; v1.1 : egalisation QBEQI ; SRNE HYP du banc compare a l'ecran, M 20h34 : E001 = charge totale
 /10 A, E204 et E20F n'ont pas d'equivalent dans son menu, donc « a_verifier » ; 20 reglages MPP confirmes a l'ecran du banc, M 20h11 ; v1.0) : DECODAGE seulement, aucun acces au materiel dans ce fichier.
 
 Entree : les reponses brutes deja lues en LECTURE SEULE par mpp_collect (memoire des convertisseurs) :
@@ -154,7 +156,51 @@ def decoder_srne(brut):
     return out, inconnus[:80]
 
 
+_ON = ["Non", "Oui"]
+FELICITY_R = {   # registre: (cle, diviseur, unite, {code: libelle} ou None)
+    0x211F: ("batterie_coupure_v", 10.0, "V", None), 0x2122: ("batterie_absorption_v", 10.0, "V", None),
+    0x2123: ("batterie_floating_v", 10.0, "V", None), 0x2156: ("batterie_retour_charge_v", 10.0, "V", None),
+    0x2159: ("batterie_retour_decharge_v", 10.0, "V", None), 0x2138: ("batterie_coupure_pct", 1, "%", None),
+    0x213F: ("batterie_retour_reseau_pct", 1, "%", None), 0x2140: ("batterie_retour_batterie_pct", 1, "%", None),
+    0x212E: ("charge_max_totale_a", 1, "A", None), 0x2130: ("charge_max_reseau_a", 1, "A", None),
+    0x2129: ("sortie_frequence_nominale_hz", 1, "", {0: "50 Hz", 1: "60 Hz"}),
+    0x212A: ("priorite_sortie", 1, "", {0: "Reseau d'abord", 1: "Solaire d'abord", 2: "SBU (batterie avant reseau)"}),
+    0x212B: ("entree_ac_plage", 1, "", {0: "Appareils (APL)", 1: "Onduleur (UPS)"}),
+    0x212C: ("priorite_charge", 1, "", {1: "Solaire d'abord", 2: "Solaire et reseau", 3: "Solaire seul"}),
+    0x212D: ("batterie_type", 1, "", {0: "AGM", 1: "Plomb ouvert", 2: "Personnalise", 3: "LiFePO4"}),
+    0x2131: ("buzzer", 1, "", _ON), 0x2133: ("redemarrage_apres_surcharge", 1, "", _ON),
+    0x2134: ("redemarrage_apres_surchauffe", 1, "", _ON), 0x2135: ("retroeclairage", 1, "", _ON),
+    0x2137: ("bypass_surcharge", 1, "", _ON),
+}
+FELICITY_BLOCS = (0x2110, 0x2120, 0x2130, 0x2140, 0x2150)   # 16 registres chacun, meme lecture que la sonde du 22/12
+
+
+def decoder_felicity(brut):
+    """brut = {"2110": [16 registres], ...} -> dict. Lecture seule : aucun de ces reglages n'est modifiable (reglage_ecrire)."""
+    regs, out, inconnus = {}, {}, []
+    for k, v in brut.items():
+        if isinstance(v, (list, tuple)):
+            for i, x in enumerate(v):
+                regs[int(k, 16) + i] = x
+    for a, (cle, div, unite, lib) in FELICITY_R.items():
+        x = regs.get(a)
+        if x is None:
+            continue
+        d = {"valeur": round(x / div, 2) if div != 1 else x, "source": "%04X" % a, "a_verifier": "a comparer a l'ecran"}
+        if lib is None:
+            d["unite"] = unite
+        else:
+            d["texte"] = (lib.get(x) if isinstance(lib, dict) else lib[x] if x < len(lib) else None) or "code %d" % x
+        out[cle] = d
+    for a in sorted(regs):
+        if a not in FELICITY_R and regs[a] not in (None, 0):
+            inconnus.append("%04X=%s" % (a, regs[a]))
+    return out, inconnus[:80]
+
+
 def decoder(marque, brut):
+    if marque == "FELICITY":
+        return decoder_felicity(brut)
     if marque == "MPP":
         return decoder_mpp(brut)
     if marque == "SRNE":
@@ -167,6 +213,14 @@ if __name__ == "__main__":   # essai sans materiel
     ex = {"QPIRI": "(230.0 21.7 230.0 50.0 21.7 5000 5000 48.0 46.0 42.0 56.4 54.0 2 30 60 0 2 2 9 01 0 0 52.0 0 1",
           "QFLAG": "(EkxyzDabjuv", "QMCHGCR": "(010 020 030 040 050 060", "QMUCHGCR": "(002 010 020 030"}
     print(json.dumps(decoder_mpp(ex), ensure_ascii=False, indent=1))
+    f = {"%04X" % b: [0] * 16 for b in FELICITY_BLOCS}      # OPTI-108, registres du 22/12 (M)
+    f["2110"][15] = 480
+    f["2120"][10], f["2120"][12], f["2120"][13], f["2120"][14] = 2, 3, 3, 80
+    f["2130"][0], f["2130"][15], f["2140"][0] = 10, 30, 60
+    d, _ = decoder_felicity(f)
+    assert (d["batterie_coupure_v"]["valeur"], d["priorite_charge"]["texte"], d["batterie_type"]["texte"], d["charge_max_totale_a"]["valeur"],
+            d["charge_max_reseau_a"]["valeur"], d["batterie_retour_reseau_pct"]["valeur"], d["batterie_retour_batterie_pct"]["valeur"]) == (
+            48.0, "Solaire seul", "LiFePO4", 80, 10, 30, 60), d
     s = {"E000": [0, 0, 200, 48, 6] + [0] * 27}
     s["E000"][5:15] = [150, 144, 146, 144, 138, 132, 126, 120, 108, 108]
     s["E200"] = [0] * 32
