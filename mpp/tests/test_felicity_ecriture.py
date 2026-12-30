@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Essai de l'ecriture Felicity (reglage_ecrire 1.7) contre un convertisseur simule sur une liaison serie virtuelle.
+"""Essai de l'ecriture Felicity (reglage_ecrire 1.8) contre un convertisseur simule sur une liaison serie virtuelle.
 Tout le trajet est joue : ordre du tableau de bord -> garde-fous -> fonction 06 -> relecture -> compte rendu. Aucun materiel."""
 import datetime as dt, json, os, pty, select, sys, tempfile, threading, time, tty, uuid
 ICI = os.path.dirname(os.path.abspath(__file__))
@@ -13,7 +13,7 @@ class Faux(threading.Thread):
         super().__init__(daemon=True)
         self.mode, self.ecrits, self.stop = mode, [], False
         self.R = {a: 0 for b in rg.rd.FELICITY_BLOCS for a in range(b, b + 16)}
-        self.R.update({0x211F: 480, 0x2122: 570, 0x2123: 570, 0x212A: 2, 0x212C: 3, 0x212D: 3, 0x212E: 100, 0x2130: 2, 0x2138: 5, 0x213F: 40, 0x2140: 85})
+        self.R.update({0x211F: 480, 0x2122: 570, 0x2123: 570, 0x212A: 2, 0x212C: 3, 0x212D: 3, 0x212E: 100, 0x2130: 2, 0x2138: 5, 0x213F: 40, 0x2140: 85, 0x2156: 520, 0x2159: 560})
         self.m, s = pty.openpty()
         tty.setraw(s)
         self.port, self.s = os.ttyname(s), s
@@ -84,8 +84,16 @@ x, f, _ = jouer("2e"); assert x["resultat"] == "fait" and len(f.ecrits) == 2
 x, f, _ = jouer("refus"); assert x["resultat"] == "refuse" and len(f.ecrits) == 1 and f.R[0x2140] == 85
 x, f, _ = jouer("sourd"); assert x["resultat"] == "refuse" and f.R[0x2140] == 85
 assert "2141:0>7" in jouer("voisin")[0]["texte"]
-for k in (dict(valeur=62), dict(valeur=105), dict(valeur=40), dict(attendu=80), dict(expire=-1), dict(reglage="batterie_coupure_v", valeur=46, attendu=48),
-          dict(reglage="batterie_retour_reseau_pct", valeur=30, attendu=40)):
+for k in (dict(valeur=62), dict(valeur=105), dict(valeur=40), dict(attendu=80), dict(expire=-1), dict(reglage="batterie_type", valeur=2, attendu=3),
+          dict(reglage="batterie_coupure_v", valeur=52, attendu=48), dict(reglage="batterie_absorption_v", valeur=55, attendu=57),
+          dict(reglage="batterie_retour_reseau_v", valeur=48, attendu=52), dict(reglage="batterie_coupure_pct", valeur=40, attendu=5),
+          dict(reglage="batterie_retour_reseau_pct", valeur=85, attendu=40), dict(reglage="priorite_charge", valeur=0, attendu=3)):
     x, f, _ = jouer("normal", **k); assert x["resultat"] == "refuse" and not f.ecrits, k
+for r, v, a, reg, mot in (("priorite_sortie", 1, 2, 0x212A, 1), ("priorite_charge", 2, 3, 0x212C, 2), ("charge_max_reseau_a", 20, 2, 0x2130, 20),
+                          ("charge_max_totale_a", 80, 100, 0x212E, 80), ("batterie_retour_reseau_v", 50.5, 52, 0x2156, 505), ("batterie_retour_batterie_v", 54, 56, 0x2159, 540),
+                          ("batterie_coupure_v", 47, 48, 0x211F, 470), ("batterie_absorption_v", 57.6, 57, 0x2122, 576), ("batterie_floating_v", 56.5, 57, 0x2123, 565),
+                          ("batterie_coupure_pct", 10, 5, 0x2138, 10), ("batterie_retour_reseau_pct", 30, 40, 0x213F, 30)):
+    x, f, recus = jouer("normal", reglage=r, valeur=v, attendu=a)
+    assert x["resultat"] == "fait" and f.ecrits == [(reg, mot)] and len(recus[0]["reglages"]["FELICITY1"]["modifiables"]) == 12, r
 x, f, _ = jouer("muet"); assert x["resultat"] == "refuse" and not f.ecrits
 print("ESSAI ECRITURE FELICITY OK")

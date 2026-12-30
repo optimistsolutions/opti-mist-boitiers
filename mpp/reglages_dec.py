@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - Lecture des REGLAGES des convertisseurs (etape 1, decision S.S. du 28/12/2026)
-reglages_dec v1.2 du 29/12/2026 (v1.2, demande S.S. 29/12 00h09 : FELICITY IVEM, registres 2110-215F en lecture seule ; carte publique
+reglages_dec v1.3 du 30/12/2026 (v1.3 : FELICITY 2156 et 2159 renommes retour sur le reseau et retour sur la batterie en V, memes noms que
+les MPP : « back to charge » et « back to discharge » designent ces deux seuils (S, a confirmer a l'ecran, menus 12 et 13) ; v1.2, demande S.S. 29/12 00h09 : FELICITY IVEM, registres 2110-215F en lecture seule ; carte publique
 github.com/daoudeddy/fsolar_esphome (IVEM6048-II), coherente avec les registres releves le 22/12 sur OPTI-108, 111 et 112 (M) mais pas
 encore comparee a l'ecran : chaque valeur est « a_verifier » ; v1.1 : egalisation QBEQI ; SRNE HYP du banc compare a l'ecran, M 20h34 : E001 = charge totale
 /10 A, E204 et E20F n'ont pas d'equivalent dans son menu, donc « a_verifier » ; 20 reglages MPP confirmes a l'ecran du banc, M 20h11 ; v1.0) : DECODAGE seulement, aucun acces au materiel dans ce fichier.
@@ -159,8 +160,8 @@ def decoder_srne(brut):
 _ON = ["Non", "Oui"]
 FELICITY_R = {   # registre: (cle, diviseur, unite, {code: libelle} ou None)
     0x211F: ("batterie_coupure_v", 10.0, "V", None), 0x2122: ("batterie_absorption_v", 10.0, "V", None),
-    0x2123: ("batterie_floating_v", 10.0, "V", None), 0x2156: ("batterie_retour_charge_v", 10.0, "V", None),
-    0x2159: ("batterie_retour_decharge_v", 10.0, "V", None), 0x2138: ("batterie_coupure_pct", 1, "%", None),
+    0x2123: ("batterie_floating_v", 10.0, "V", None), 0x2156: ("batterie_retour_reseau_v", 10.0, "V", None),
+    0x2159: ("batterie_retour_batterie_v", 10.0, "V", None), 0x2138: ("batterie_coupure_pct", 1, "%", None),
     0x213F: ("batterie_retour_reseau_pct", 1, "%", None), 0x2140: ("batterie_retour_batterie_pct", 1, "%", None),
     0x212E: ("charge_max_totale_a", 1, "A", None), 0x2130: ("charge_max_reseau_a", 1, "A", None),
     0x2129: ("sortie_frequence_nominale_hz", 1, "", {0: "50 Hz", 1: "60 Hz"}),
@@ -176,7 +177,7 @@ FELICITY_BLOCS = (0x2110, 0x2120, 0x2130, 0x2140, 0x2150)   # 16 registres chacu
 
 
 def decoder_felicity(brut):
-    """brut = {"2110": [16 registres], ...} -> dict. Lecture seule : aucun de ces reglages n'est modifiable (reglage_ecrire)."""
+    """brut = {"2110": [16 registres], ...} -> dict. Decodage seul ; ecriture : reglage_ecrire 1.8."""
     regs, out, inconnus = {}, {}, []
     for k, v in brut.items():
         if isinstance(v, (list, tuple)):
