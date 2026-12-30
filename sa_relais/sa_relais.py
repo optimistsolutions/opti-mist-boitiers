@@ -10,7 +10,7 @@ sous le code OPTI-XXX du site. Le tableau de bord l'archive dans DIRECT_5MIN : v
 5 minutes pour les sites Solar Assistant, sans boitier sur site et sans minutes GitHub.
 
 SECURITE (obligatoire) :
-  - Ce programme n'appelle QUE "site <slug> metrics". Toute autre commande est refusee par sacli_lecture().
+  - Ce programme n'appelle QUE "site <slug> metrics" et, depuis la v1.2, "site <slug> authorize" (autorisation de lire, reponse jetee). Toute autre commande est refusee par sacli_lecture().
   - Le jeton Solar Assistant est configure pour l'utilisateur systeme "optisa" (HOME=/var/lib/optisa, droits 700),
     jamais dans ce fichier, jamais dans GitHub, jamais dans le chat.
   - Le jeton permet aussi des ecritures (commande "set") : ne jamais lancer sacli a la main avec ce compte
@@ -25,6 +25,13 @@ Configuration : /etc/opti061/sa_relais.conf (droits 640, root:optisa)
   sites = OPTI-XXX:nom-du-module-solar-assistant, OPTI-YYY:autre-module (liste reelle : sur le boitier seulement)
 Usage : sa_relais.py --once | --test (lit et affiche, n'envoie rien)
 
+v1.2 (30/12/2026, faux « hors ligne » d'OPTI-063 et OPTI-065 le 29/12 au soir) :
+  - TOUJOURS par internet : sacli essaie d'abord l'adresse locale du site ; or les box des clients donnent les memes adresses
+    que le reseau du bureau (192.168.11.x) et un autre appareil repondait a la place (065). L'adresse locale est videe dans la
+    memoire d'autorisations de sacli avant chaque lecture ;
+  - refus 401 : sacli garde une autorisation 8 h, meme perimee (063 apres le changement de son acces SSH). Elle est redemandee,
+    puis la lecture refaite une fois ; au plus une fois par 30 min et par site (un site debranche repond aussi 401).
+    En cas de probleme avec cette memoire, la lecture se fait comme en v1.1.
 v1.1 (15/11/2026 21h, GO S.S. : extension aux 20 sites Solar Assistant actifs) :
   - attente maximale 15 s par site (au lieu de 40) : 20 sites tiennent dans la limite de 290 s du service ;
   - compteurs DU JOUR calcules par le boitier : les compteurs Solar Assistant ne repartent pas tous de zero a minuit
@@ -36,13 +43,17 @@ v1.1 (15/11/2026 21h, GO S.S. : extension aux 20 sites Solar Assistant actifs) :
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
+import time
 import urllib.request
 
-VERSION = "1.1 (15/11/2026)"
+VERSION = "1.2 (30/12/2026)"
 ETAT = "/var/lib/optisa/compteurs.json"
 SACLI = "/opt/optisa/sacli"
+AUTORISATIONS = os.path.expanduser("~/.config/solar-assistant/authorize_cache.toml")   # ecrit par sacli (v0.2.7)
+AUTO_MAX_S, RENOUV_MIN_S = 7 * 3600, 1800      # renouvelee avant les 8 h de sacli ; 401 : 1 renouvellement par 30 min
 CONF = "/etc/opti061/sa_relais.conf"
 ENVOI_CONF = "/etc/opti061/envoi.conf"
 CLES = {   # sujet Solar Assistant -> champ direct (noms relevés dans notre code de supervision, M)
@@ -67,11 +78,71 @@ def lire_conf(chemin, defaut):
     return cfg
 
 
-def sacli_lecture(slug):
-    """SEULE commande autorisee : site <slug> metrics (lecture)."""
-    if not slug or any(c in slug for c in " ;|&$`'\"\\/"):
+def blocs_autorisations():
+    """Contenu du fichier decoupe en blocs [sites.N] ; liste vide s'il n'existe pas."""
+    try:
+        texte = open(AUTORISATIONS, encoding="utf-8").read()
+    except OSError:
+        return []
+    return [b for b in re.split(r"(?m)^(?=[ \t]*\[)", texte) if b]
+
+
+def est_bloc(b, slug):
+    """Autorisation de LECTURE de ce site (les autorisations SSH, « N:ssh », ne sont pas touchees)."""
+    n = re.search(r'(?m)^\s*site_name\s*=\s*"([^"]*)"', b)
+    return bool(re.match(r'\s*\[sites\."?\d+"?\]', b)) and bool(n) and n.group(1).lower() == slug.lower()
+
+
+def ecrire_blocs(blocs):
+    tmp = AUTORISATIONS + ".relais"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("".join(blocs))
+    os.replace(tmp, AUTORISATIONS)
+
+
+def par_internet(slug, renouveler=False):
+    """v1.2 : autorisation recente et sans adresse locale. Ne bloque jamais la lecture."""
+    try:
+        blocs = blocs_autorisations()
+        garde = []
+        for b in blocs:
+            if est_bloc(b, slug):
+                c = re.search(r'(?m)^\s*cached_at\s*=\s*"([^"]+)"', b)
+                try:
+                    age = time.time() - dt.datetime.fromisoformat(c.group(1).replace("Z", "+00:00")).timestamp()
+                except (AttributeError, ValueError):
+                    age = AUTO_MAX_S
+                if renouveler or not 0 <= age < AUTO_MAX_S:
+                    continue
+            garde.append(b)
+        if len(garde) != len(blocs):
+            ecrire_blocs(garde)
+        if not any(est_bloc(b, slug) for b in garde):      # la reponse contient un jeton : jamais lue ni affichee
+            subprocess.run([SACLI, "site", slug, "authorize"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        blocs = blocs_autorisations()
+        neufs = [re.sub(r'(?m)^(\s*local_ip\s*=\s*)".*"', r'\1""', b) if est_bloc(b, slug) else b for b in blocs]
+        if neufs != blocs:
+            ecrire_blocs(neufs)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        print("autorisation %s : %s, lecture comme en v1.1" % (slug, type(e).__name__))
+
+
+def sacli_metrics(slug):
+    return subprocess.run([SACLI, "site", slug, "metrics"], capture_output=True, text=True, timeout=15)
+
+
+def sacli_lecture(slug, renouv=None):
+    """Seules commandes autorisees : site <slug> metrics (lecture) et site <slug> authorize (autorisation de lire)."""
+    if not slug or slug.startswith("-") or any(c in slug for c in " ;|&$`'\"\\/"):
         raise ValueError("slug refuse")
-    r = subprocess.run([SACLI, "site", slug, "metrics"], capture_output=True, text=True, timeout=15)
+    renouv = {} if renouv is None else renouv
+    par_internet(slug)
+    r = sacli_metrics(slug)
+    if r.returncode != 0 and "error 401" in (r.stderr or "") and not 0 <= time.time() - renouv.get(slug, 0) < RENOUV_MIN_S:
+        renouv[slug] = int(time.time())
+        par_internet(slug, renouveler=True)
+        r = sacli_metrics(slug)
     if r.returncode != 0:
         return None, (r.stderr or "").strip()[:80]
     m = {}
@@ -153,7 +224,7 @@ def main():
     for s in sites:
         code, slug = [x.strip() for x in s.split(":", 1)]
         try:
-            m, err = sacli_lecture(slug)
+            m, err = sacli_lecture(slug, etat.setdefault("_renouvellements", {}))
         except Exception as e:
             m, err = None, type(e).__name__
         v = valeurs(m) if m else {}
