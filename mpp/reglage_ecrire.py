@@ -2,7 +2,9 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - MODIFIER UN REGLAGE d'un convertisseur (etape 2, decision S.S. du 28/12/2026)
-reglage_ecrire v1.8 du 30/12/2026 (v1.8, S.S. 30/12 18h42 « pourquoi pas tous les reglages valides, comme sur les autres » : les reglages
+reglage_ecrire v1.9 du 30/12/2026 (v1.9, GO S.S. 30/12 20h33 : ORDRE GROUPE, plusieurs reglages et / ou plusieurs convertisseurs en un seul
+ordre ; tout le lot est controle avant la 1re ecriture, une incoherence = rien n'est ecrit ; ensuite un registre a la fois, relu ; arret au
+premier echec, choix « A » de S.S. ; v1.8, S.S. 30/12 18h42 « pourquoi pas tous les reglages valides, comme sur les autres » : les reglages
 classiques de la decision du 30/12 10h00 sont ouverts sur FELICITY, memes noms et memes tensions que les MPP, plus les seuils en % ; type de
 batterie toujours en lecture, choix « A » ; v1.7, ordre S.S. 30/12 18h25 « on le fait a distance justement pour tester » : 1er reglage FELICITY IVEM,
 un seul registre, 2140 = retour sur la batterie en %, 10-100 par pas de 5 ; sens confirme par le comportement d'OPTI-031, retour a 85 % les
@@ -43,7 +45,8 @@ import felicity_collect as fc      # liaison Modbus 9600, CRC, dossiers
 import mpp_probe as mp             # trame PI30, liaison 2400
 import reglages_dec as rd          # decodage (lecture avant / apres)
 
-VERSION = "reglage_ecrire 1.8"
+VERSION = "reglage_ecrire 1.9"
+LOT_MAX, LOT_DUREE_S = 36, 600                                # v1.9
 mp.securiser(fc)
 ORDRE = "MODIFIER MAINTENANT"
 JOURNAL = os.path.join(fc.DATA, "reglages_journal.jsonl")
@@ -350,7 +353,7 @@ def tracer(ligne):
 def traces_en_attente(n=20):
     """Les reglages d'abord : une rafale de tentatives SSH ne retarde jamais la trace d'une modification."""
     L = _file(lambda L: L)
-    return sorted(L, key=lambda x: x.get("type") != "reglage")[:n]
+    return sorted(L, key=lambda x: {"reglage": 0, "lot": 1}.get(x.get("type"), 2))[:n]
 
 
 def traces_recues(ids):
@@ -424,6 +427,7 @@ def modifiables(marque, dec):
     out = {}
     if marque not in REGLAGES:
         return out
+    out["_lot"] = LOT_MAX                                        # v1.9 : ce boitier sait executer un ordre groupe
     sysv = systeme_v(marque, dec)
     for cle, r in REGLAGES[marque].items():
         b = bornes(marque, cle, sysv)
@@ -456,12 +460,12 @@ def coherent(dec, cle, v):
 
 def recevoir_ordre(o):
     """Appele par mpp_collect avec la reponse du tableau de bord. Ecrit l'ordre et lance l'execution a part (le releve se termine d'abord)."""
-    if not isinstance(o, dict) or not re.fullmatch(r"[0-9a-f]{16,40}", str(o.get("id") or "")) or o.get("action") not in ("modifier", "lire"):
+    if not isinstance(o, dict) or not re.fullmatch(r"[0-9a-f]{16,40}", str(o.get("id") or "")) or o.get("action") not in ("modifier", "lire", "lot"):
         return "ordre=refuse(format)"
     if o["id"] in (fc.lire_json(FAITS_F, []) or []):
         return "ordre=deja_pris"
     fc.ecrire_json(ORDRE_F, o)
-    subprocess.run(["systemd-run", "--collect", "--quiet", "--unit=opti-reglage", "--property=RuntimeMaxSec=300",
+    subprocess.run(["systemd-run", "--collect", "--quiet", "--unit=opti-reglage", "--property=RuntimeMaxSec=900",
                     sys.executable or "/usr/bin/python3", os.path.abspath(__file__), "--distant"],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)   # attendu : sinon tue a la fin du releve
     return "ordre=recu"
@@ -481,6 +485,16 @@ def poster(corps):
 
 
 def envoyer_traces(lus=None):
+    """v1.9 : 20 traces par envoi ; un ordre groupe peut en demander plusieurs."""
+    ok = _envoyer_traces(lus)
+    for _ in range(3):
+        if not ok or not traces_en_attente(1):
+            break
+        ok = _envoyer_traces()
+    return ok
+
+
+def _envoyer_traces(lus=None):
     """Envoi immediat ; en cas d'echec les traces restent en file et partent avec le prochain releve complet."""
     T = traces_en_attente()
     corps = {"acces": T}
@@ -509,6 +523,92 @@ def tout_relire():
     return lus
 
 
+def ordonner(dec, L):
+    """v1.9 : range les modifications d'un convertisseur pour que chaque etape reste coherente. Renvoie (liste, motif)."""
+    etat, reste, out, motif = {k: dict(x) for k, x in dec.items() if isinstance(x, dict)}, list(L), [], ""
+    while reste:
+        for x in reste:
+            motif = coherent(etat, x["reglage"], x["v"])
+            if not motif:
+                break
+        else:
+            return [], motif
+        reste.remove(x)
+        out.append(x)
+        etat.setdefault(x["reglage"], {})["valeur"] = x["v"]
+    return out, ""
+
+
+def preparer_lot(o):
+    """v1.9 : controle TOUT le lot avant la premiere ecriture. Renvoie la liste ordonnee ; sort (rien d'ecrit) au premier defaut."""
+    L = o.get("items")
+    if not isinstance(L, list) or not 1 <= len(L) <= LOT_MAX or not all(isinstance(x, dict) for x in L):
+        sortir("ordre groupe illisible : rien n'a ete ecrit")
+    if len({(x.get("conv"), x.get("reglage")) for x in L}) != len(L):
+        sortir("un reglage est demande deux fois : rien n'a ete ecrit")
+    conv, unites = convertisseurs()
+    par = {c[0]: c for c in conv}
+    rangs = []
+    for nom in dict.fromkeys(x.get("conv") for x in L):
+        if nom not in par or par[nom][2] not in REGLAGES:
+            sortir("%s : convertisseur absent ou non modifiable, rien n'a ete ecrit" % nom)
+        _, port, marque = par[nom]
+        g = verrou()
+        try:
+            _, dec = lire(marque, port, (unites.get(port) or [1])[0])
+        finally:
+            g.close()
+        if not dec:
+            sortir("%s : lecture impossible, rien n'a ete ecrit" % nom)
+        M = []
+        for x in [y for y in L if y.get("conv") == nom]:
+            cle, va = str(x.get("reglage")), valeur_actuelle(dec, x.get("reglage"))
+            _, v = preparer(marque, cle, str(x.get("valeur")), systeme_v(marque, dec))
+            try:
+                ok = va is not None and abs(float(va) - float(x.get("attendu"))) <= 0.051
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                sortir("%s, %s : la valeur a change depuis l'affichage (%s vu, %s lu), rien n'a ete ecrit" % (nom, cle, x.get("attendu"), va))
+            choix = valeur_actuelle(dec, "choix_" + cle)
+            if choix and v not in choix:
+                sortir("%s, %s : %s non propose par le convertisseur, rien n'a ete ecrit" % (nom, cle, v))
+            M.append(dict(x, v=v))
+        M, motif = ordonner(dec, M)
+        if motif:
+            sortir("%s : %s ; rien n'a ete ecrit" % (nom, motif))
+        rangs.append(M)
+    return [M[i] for i in range(max(len(M) for M in rangs)) for M in rangs if i < len(M)]   # meme reglage sur tous, puis le suivant
+
+
+def executer_lot(o):
+    """v1.9 : ecrit le lot un reglage a la fois (modifier : memes garde-fous) ; arret au premier echec. Renvoie (faits, total, motif)."""
+    commun = dict(PARAMS)
+    L, faits, debut = preparer_lot(o), 0, time.time()
+    for x in L:
+        if time.time() - debut > LOT_DUREE_S:
+            return faits, len(L), "temps depasse"
+        PARAMS.clear()
+        PARAMS.update(commun, **{"--conv": x["conv"], "--reglage": x["reglage"], "--valeur": str(x["v"]), "attendu": x["attendu"]})
+        TRACE.clear()
+        try:
+            modifier()
+            code = 0
+        except SystemExit as e:
+            code = e.code or 0
+        except Exception as e:
+            code = 1
+            globals()["DERNIER"] = "erreur %s" % type(e).__name__
+        if not TRACE:                                            # arrete avant l'ecriture, ou deja a la bonne valeur
+            tracer({"type": "reglage", "ordre": o["id"], "conv": x["conv"], "reglage": x["reglage"], "avant": x["attendu"], "demande": x["v"],
+                    "apres": x["v"] if code == 0 else None, "resultat": "inchange" if code == 0 else "refuse", "texte": DERNIER,
+                    "qui": o.get("qui"), "pourquoi": o.get("pourquoi"), "voie": "tableau de bord", "version": VERSION})
+        if code:
+            return faits, len(L), "%s, %s : %s" % (x["conv"], x["reglage"], TRACE.get("reponse") or DERNIER)
+        faits += 1
+    return faits, len(L), ""
+
+
 def distant():
     """v1.5 : execute l'ordre en attente, une seule fois, puis rend compte."""
     global PARAMS
@@ -523,7 +623,7 @@ def distant():
         os.remove(ORDRE_F)
     except OSError:
         pass
-    motif, code = "", 0
+    motif, code, faits, total = "", 0, 0, len(o.get("items") or [])
     PARAMS = {"id": o["id"]}
     try:
         try:
@@ -532,6 +632,10 @@ def distant():
             fin = None
         if fin is None or not fc.horloge_ok() or dt.datetime.now(dt.timezone.utc) > fin:
             sortir("ordre expire ou heure du boitier non verifiee : rien n'a ete ecrit")
+        if o["action"] == "lot":                                 # v1.9
+            PARAMS.update({"--ordre": o.get("ordre"), "--qui": o.get("qui"), "--pourquoi": o.get("pourquoi"),
+                           "--urgence": o.get("urgence") or None, "confirme": o.get("confirme")})
+            faits, total, motif = executer_lot(o)
         if o["action"] == "modifier":
             PARAMS.update({"--ordre": o.get("ordre"), "--conv": o.get("conv"), "--reglage": o.get("reglage"),
                            "--valeur": str(o.get("valeur")), "--qui": o.get("qui"), "--pourquoi": o.get("pourquoi"),
@@ -546,6 +650,9 @@ def distant():
         tracer({"type": "reglage", "ordre": o["id"], "conv": o.get("conv"), "reglage": o.get("reglage"), "demande": o.get("valeur"),
                 "avant": o.get("attendu"), "resultat": "inchange" if code == 0 else ("erreur" if motif.startswith("erreur") else "refuse"),
                 "texte": motif, "qui": o.get("qui"), "pourquoi": o.get("pourquoi"), "voie": "tableau de bord", "version": VERSION})
+    if o["action"] == "lot":                                     # v1.9 : bilan du lot, apres le detail
+        tracer({"type": "lot", "ordre": o["id"], "faits": faits, "total": total, "qui": o.get("qui"), "pourquoi": o.get("pourquoi"),
+                "resultat": "fait" if total and faits == total and not motif else ("partiel" if faits else "refuse"), "texte": motif, "version": VERSION})
     lus = {}
     try:
         g = verrou()
@@ -723,7 +830,7 @@ def essai():
     f = {"batterie_coupure_pct": {"valeur": 5}, "batterie_retour_reseau_pct": {"valeur": 40}, "batterie_retour_batterie_pct": {"valeur": 85}}
     assert not coherent(f, "batterie_retour_batterie_pct", 60) and coherent(f, "batterie_retour_batterie_pct", 40)
     assert coherent({}, "batterie_retour_batterie_pct", 60)
-    assert modifiables("FELICITY", f)["batterie_retour_batterie_pct"][4][:3] == [10, 15, 20] and len(modifiables("FELICITY", f)) == 3
+    assert modifiables("FELICITY", f)["batterie_retour_batterie_pct"][4][:3] == [10, 15, 20] and len(modifiables("FELICITY", f)) == 4
     for mauvais in (("FELICITY", "batterie_retour_batterie_pct", "62", None), ("FELICITY", "batterie_retour_batterie_pct", "105", None),
                     ("FELICITY", "batterie_type", "2", 48.0), ("FELICITY", "priorite_charge", "0", 48.0), ("FELICITY", "batterie_coupure_v", "46", None),("MPP", "priorite_sortie", "5", 48.0), ("MPP", "batterie_coupure_v", "39", 48.0),
                     ("MPP", "inexistant", "1", 48.0), ("MPP", "batterie_coupure_v", "44", None), ("SRNE", "priorite_charge", "3", 48.0)):

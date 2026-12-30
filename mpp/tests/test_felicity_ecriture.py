@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Essai de l'ecriture Felicity (reglage_ecrire 1.8) contre un convertisseur simule sur une liaison serie virtuelle.
+"""Essai de l'ecriture Felicity (reglage_ecrire 1.9) contre un convertisseur simule sur une liaison serie virtuelle.
 Tout le trajet est joue : ordre du tableau de bord -> garde-fous -> fonction 06 -> relecture -> compte rendu. Aucun materiel."""
 import datetime as dt, json, os, pty, select, sys, tempfile, threading, time, tty, uuid
 ICI = os.path.dirname(os.path.abspath(__file__))
@@ -94,6 +94,49 @@ for r, v, a, reg, mot in (("priorite_sortie", 1, 2, 0x212A, 1), ("priorite_charg
                           ("batterie_coupure_v", 47, 48, 0x211F, 470), ("batterie_absorption_v", 57.6, 57, 0x2122, 576), ("batterie_floating_v", 56.5, 57, 0x2123, 565),
                           ("batterie_coupure_pct", 10, 5, 0x2138, 10), ("batterie_retour_reseau_pct", 30, 40, 0x213F, 30)):
     x, f, recus = jouer("normal", reglage=r, valeur=v, attendu=a)
-    assert x["resultat"] == "fait" and f.ecrits == [(reg, mot)] and len(recus[0]["reglages"]["FELICITY1"]["modifiables"]) == 12, r
+    assert x["resultat"] == "fait" and f.ecrits == [(reg, mot)] and len(recus[0]["reglages"]["FELICITY1"]["modifiables"]) == 13, r
 x, f, _ = jouer("muet"); assert x["resultat"] == "refuse" and not f.ecrits
+
+
+def lot(modes, items, relances=0):
+    """v1.9 : ordre groupe sur plusieurs convertisseurs simules."""
+    d = tempfile.mkdtemp()
+    for n in ("JOURNAL", "ORDRE_F", "FAITS_F", "FILE_F", "CURSEUR_F"):
+        setattr(rg, n, os.path.join(d, os.path.basename(getattr(rg, n))))
+    F = [Faux(m) for m in modes]
+    for f in F:
+        f.start()
+    recus = []
+    rg.convertisseurs = lambda: ([("FELICITY%d" % (i + 1), f.port, "FELICITY") for i, f in enumerate(F)], {})
+    rg.poster = lambda c: recus.append(json.loads(json.dumps(c))) or True
+    rg.TRACE.clear(); rg.DERNIER = ""
+    fc.ecrire_json(rg.ORDRE_F, {"id": uuid.uuid4().hex, "action": "lot", "items": [dict(zip(("conv", "reglage", "valeur", "attendu"), x)) for x in items],
+                   "qui": "S.S.", "pourquoi": "essai", "urgence": "essai", "confirme": "OPTI-031", "ordre": "MODIFIER MAINTENANT",
+                   "expire": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=20)).isoformat()})
+    t = time.time(); rg.distant()
+    for f in F:
+        f.stop = True
+    T = [x for c in recus for x in c["acces"]]
+    b = [x for x in T if x["type"] == "lot"][0]
+    print("LOT %-9s %s/%s en %d s, %d envoi(s) | %s" % (b["resultat"], b["faits"], b["total"], time.time() - t, len(recus), b.get("texte", "")))
+    return b, [x for x in T if x["type"] == "reglage"], F
+
+
+C3 = ["FELICITY1", "FELICITY2", "FELICITY3"]
+RB, RR, AB, FL = "batterie_retour_batterie_pct", "batterie_retour_reseau_pct", "batterie_absorption_v", "batterie_floating_v"
+b, T, F = lot(["normal"] * 3, [(c, RB, 60, 85) for c in C3])                              # 1 reglage, 3 convertisseurs
+assert b["resultat"] == "fait" and all(f.ecrits == [(0x2140, 60)] for f in F) and [x["conv"] for x in T] == C3
+b, T, F = lot(["normal"] * 2, [(c, r, v, a) for c in C3[:2] for r, v, a in ((FL, 57.6, 57), (AB, 57.6, 57), (RR, 85, 40), (RB, 95, 85))])
+assert b["resultat"] == "fait" and all([a for a, _ in f.ecrits] == [0x2122, 0x2123, 0x2140, 0x213F] for f in F), [f.ecrits for f in F]   # ordre coherent trouve seul
+b, T, F = lot(["normal", "refus", "normal"], [(c, RB, 60, 85) for c in C3])               # echec au 2e : arret, le 3e n'est pas touche
+assert b["resultat"] == "partiel" and b["faits"] == 1 and not F[2].ecrits and F[0].R[0x2140] == 60 and [x["resultat"] for x in T] == ["fait", "refuse"]
+for modes, it in ((["normal", "muet"], [(c, RB, 60, 85) for c in C3[:2]]), (["normal"] * 2, [(C3[0], RB, 60, 85), (C3[1], RB, 60, 80)]),
+                  (["normal"] * 2, [(C3[0], RB, 60, 85), (C3[1], RB, 40, 85)]), (["normal"] * 2, [(C3[0], RB, 60, 85), (C3[1], "batterie_type", 2, 3)]),
+                  (["normal"], [(C3[0], RB, 60, 85), ("MPP9", RB, 60, 85)]), (["normal"], [(C3[0], RB, 60, 85)] * 2), (["normal"], [])):
+    b, T, F = lot(modes, it)
+    assert b["resultat"] == "refuse" and not any(f.ecrits for f in F) and not T, it         # un seul defaut : rien n'est ecrit
+tout = [("priorite_sortie", 1, 2), ("priorite_charge", 2, 3), ("charge_max_reseau_a", 20, 2), ("charge_max_totale_a", 80, 100), ("batterie_retour_reseau_v", 50.5, 52),
+        ("batterie_retour_batterie_v", 54, 56), ("batterie_coupure_v", 47, 48), (AB, 57.6, 57), (FL, 56.5, 57), ("batterie_coupure_pct", 10, 5), (RR, 30, 40), (RB, 60, 85)]
+b, T, F = lot(["normal"] * 3, [(c,) + x for c in C3 for x in tout])                       # lot maximum : 12 reglages x 3
+assert b["resultat"] == "fait" and b["faits"] == 36 and len(T) == 36
 print("ESSAI ECRITURE FELICITY OK")
