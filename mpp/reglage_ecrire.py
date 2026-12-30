@@ -2,7 +2,11 @@
 # -*- coding: utf-8 -*-
 """
 OPTI-MIST SOLUTIONS - MODIFIER UN REGLAGE d'un convertisseur (etape 2, decision S.S. du 28/12/2026)
-reglage_ecrire v1.6 du 29/12/2026 (v1.6 : connexions SSH enfin tracees — journalctl 257 du boitier refuse --since avec --cursor-file, et
+reglage_ecrire v1.8 du 30/12/2026 (v1.8, S.S. 30/12 18h42 « pourquoi pas tous les reglages valides, comme sur les autres » : les reglages
+classiques de la decision du 30/12 10h00 sont ouverts sur FELICITY, memes noms et memes tensions que les MPP, plus les seuils en % ; type de
+batterie toujours en lecture, choix « A » ; v1.7, ordre S.S. 30/12 18h25 « on le fait a distance justement pour tester » : 1er reglage FELICITY IVEM,
+un seul registre, 2140 = retour sur la batterie en %, 10-100 par pas de 5 ; sens confirme par le comportement d'OPTI-031, retour a 85 % les
+23-30/12 (M) ; fonction 06, carte publique fsolar_esphome ; les 15 autres registres du bloc sont compares avant et apres ; v1.6 : connexions SSH enfin tracees — journalctl 257 du boitier refuse --since avec --cursor-file, et
 l'erreur passait inapercue (M OPTI-012 29/12, aucune ligne recue) ; relecture des Felicity a la demande ; v1.5, demande S.S. 21h43 : ordre donne depuis le tableau de bord par un administrateur identifie,
 venu chercher par le boitier (aucune connexion entrante), memes garde-fous ; un ordre n'est execute qu'une fois et expire ; refus si la
 valeur a change depuis l'affichage ou si l'ensemble des tensions devient incoherent ; trace de chaque modification et de chaque
@@ -39,7 +43,7 @@ import felicity_collect as fc      # liaison Modbus 9600, CRC, dossiers
 import mpp_probe as mp             # trame PI30, liaison 2400
 import reglages_dec as rd          # decodage (lecture avant / apres)
 
-VERSION = "reglage_ecrire 1.6"
+VERSION = "reglage_ecrire 1.8"
 mp.securiser(fc)
 ORDRE = "MODIFIER MAINTENANT"
 JOURNAL = os.path.join(fc.DATA, "reglages_journal.jsonl")
@@ -73,6 +77,20 @@ REGLAGES = {
         "batterie_absorption_v": (0xE008, 10, 48.0, 58.4, 0.1, True, "V : absorption"),
         "batterie_floating_v": (0xE009, 10, 48.0, 58.4, 0.1, True, "V : floating"),
     },
+}
+REGLAGES["FELICITY"] = {   # v1.7 : (registre, echelle, min, max, pas, base_12v, libelle) ; v1.8 : reglages classiques, un registre a la fois
+    "priorite_sortie": (0x212A, 1, 0, 2, 1, False, "0 reseau d'abord, 1 solaire d'abord, 2 SBU"),
+    "priorite_charge": (0x212C, 1, 1, 3, 1, False, "1 solaire d'abord, 2 solaire et reseau, 3 solaire seul"),
+    "charge_max_reseau_a": (0x2130, 1, 2, 100, 1, False, "A : courant de charge reseau"),
+    "charge_max_totale_a": (0x212E, 1, 10, 100, 1, False, "A : courant de charge total"),
+    "batterie_retour_reseau_v": (0x2156, 10, 44.0, 54.0, 0.1, False, "V : retour sur reseau en SBU (batterie sans %)"),
+    "batterie_retour_batterie_v": (0x2159, 10, 48.0, 58.0, 0.1, False, "V : retour sur batterie en SBU (batterie sans %)"),
+    "batterie_coupure_v": (0x211F, 10, 42.0, 48.0, 0.1, False, "V : coupure batterie"),
+    "batterie_absorption_v": (0x2122, 10, 48.0, 58.4, 0.1, False, "V : absorption"),
+    "batterie_floating_v": (0x2123, 10, 48.0, 58.4, 0.1, False, "V : floating"),
+    "batterie_coupure_pct": (0x2138, 1, 0, 90, 5, False, "% : coupure batterie"),
+    "batterie_retour_reseau_pct": (0x213F, 1, 5, 95, 5, False, "% : retour sur le reseau en SBU"),
+    "batterie_retour_batterie_pct": (0x2140, 1, 10, 100, 5, False, "% : retour sur la batterie en SBU"),
 }
 SRNE_BLOCS = ((0xE000, 16), (0xE200, 16))        # 16 au plus : 32 refuse par le SRNE du banc (M 28/12)
 
@@ -179,7 +197,58 @@ def ecrire_srne(port, adr, reg, val):
         os.close(fd)
 
 
+def ecrire_felicity(port, adr, reg, val):
+    """v1.7 : fonction 06, un registre. Le bloc de 16 est lu avant (liaison prouvee) et relu apres : la relecture seule decide.
+    2 envois au plus, le 2e seulement si la valeur n'a pas change (cet appareil ecrit parfois sans accuser reception)."""
+    import select, termios
+    fc.PORT = port
+    fd = fc.ouvrir()
+    time.sleep(0.3)
+    bloc, i = reg & 0xFFF0, reg & 0x0F
+    try:
+        base = fc.lire(fd, bloc, 16, 3, adr)
+        if base is None:
+            return False, "liaison non sure : rien n'a ete ecrit"
+        req = bytes([adr, 6, reg >> 8, reg & 0xFF, (val >> 8) & 0xFF, val & 0xFF])
+        req += fc.crc16(req)
+        rep = "sans accuse"
+        for envoi in (1, 2):
+            time.sleep(0.5)
+            termios.tcflush(fd, termios.TCIOFLUSH)
+            os.write(fd, req)
+            buf, fin = b"", time.time() + 2.0
+            while time.time() < fin:
+                if select.select([fd], [], [], 0.05)[0]:
+                    try:
+                        buf += os.read(fd, 256)
+                    except BlockingIOError:
+                        pass
+                k = buf.find(bytes([adr, 0x86]))
+                if k >= 0 and len(buf) >= k + 5 and fc.crc16(buf[k:k + 3]) == buf[k + 3:k + 5]:
+                    return False, "exception Modbus %02X (reglage refuse par le convertisseur)" % buf[k + 2]
+                if req in buf:
+                    rep = "echo fonction 06"
+                    break
+            r = None
+            for _ in range(5):
+                time.sleep(1)
+                r = fc.lire(fd, bloc, 16, 2, adr)
+                if r is not None and r[i] == val:
+                    break
+            if r is None:
+                return False, "%s, relecture muette (envoi %d)" % (rep, envoi)
+            autres = ["%04X:%d>%d" % (bloc + n, base[n], r[n]) for n in range(16) if n != i and r[n] != base[n]]
+            if r[i] == val or autres:
+                return r[i] == val, "%s (envoi %d)%s" % (rep, envoi, " ; AUTRES REGISTRES CHANGES " + " ".join(autres) if autres else "")
+        return False, "%s, valeur inchangee apres 2 envois" % rep
+    finally:
+        os.close(fd)
+
+
 def systeme_v(marque, dec):
+    if marque == "FELICITY":                                     # v1.8 : pas de registre « tension du systeme » : deduite de l'absorption lue
+        x = (dec.get("batterie_absorption_v") or {}).get("valeur")
+        return 48.0 if x and 44 <= x <= 62 else 24.0 if x and 22 <= x <= 31 else None
     k = "batterie_tension_nominale_v" if marque == "MPP" else "systeme_tension_v"
     v = (dec.get(k) or {}).get("valeur")
     try:
@@ -219,16 +288,16 @@ def preparer(marque, cle, valeur, sysv):
         sortir("valeur non numerique : %s" % valeur)
     if not (lo <= v <= hi):
         sortir("valeur %s hors bornes [%s ; %s] : refusee" % (valeur, lo, hi))
-    if pas == 1:
-        if v != int(v):
-            sortir("valeur entiere attendue")
+    if pas >= 1:
+        if v != int(v) or (pas > 1 and int(v) % pas):            # v1.7 : pas de 5 sur FELICITY
+            sortir("valeur entiere attendue" + (", par pas de %d" % pas if pas > 1 else ""))
         v = int(v)
     else:
         v = round(v, 1)
     if marque == "MPP":
         cmd, fmt = REGLAGES["MPP"][cle][0], REGLAGES["MPP"][cle][1]
         return cmd + (fmt % v), v
-    reg, ech, _, _, _, base12, _ = REGLAGES["SRNE"][cle]
+    reg, ech, _, _, _, base12, _ = REGLAGES[marque][cle]
     brut = v / (sysv / 12.0) if base12 else v
     return (reg, int(round(brut * ech))), v
 
@@ -359,19 +428,27 @@ def modifiables(marque, dec):
     for cle, r in REGLAGES[marque].items():
         b = bornes(marque, cle, sysv)
         if b and valeur_actuelle(dec, cle) is not None:
-            out[cle] = [b[0], b[1], b[2], r[-1], valeur_actuelle(dec, "choix_" + cle)]
+            choix = list(range(b[0], b[1] + 1, b[2])) if marque == "FELICITY" and (b[2] > 1 or cle.startswith("priorite_")) else valeur_actuelle(dec, "choix_" + cle)
+            out[cle] = [b[0], b[1], b[2], r[-1], choix]
     return out
 
 
 def coherent(dec, cle, v):
     """Tensions batterie dans le bon ordre apres modification. Renvoie un motif de refus, ou ''."""
+    if cle.endswith("_pct"):                                     # v1.8 : coupure < retour reseau < retour batterie
+        noms = ("batterie_coupure_pct", "batterie_retour_reseau_pct", "batterie_retour_batterie_pct")
+        x = [v if k == cle else valeur_actuelle(dec, k) for k in noms]
+        if None in x:
+            return "un des trois seuils en % n'a pas ete lu"
+        return "" if x[0] < x[1] < x[2] else "ordre a respecter : coupure (%s %%) < retour reseau (%s %%) < retour batterie (%s %%)" % tuple(x)
     if not cle.endswith("_v"):
         return ""
-    x = {k: valeur_actuelle(dec, k) for k in ("batterie_coupure_v", "batterie_retour_reseau_v", "batterie_retour_decharge_v",
+    x = {k: valeur_actuelle(dec, k) for k in ("batterie_coupure_v", "batterie_retour_reseau_v", "batterie_retour_batterie_v", "batterie_retour_decharge_v",
                                               "batterie_floating_v", "batterie_absorption_v")}
     x[cle] = v
     for bas, haut, strict in (("batterie_coupure_v", "batterie_retour_reseau_v", True), ("batterie_coupure_v", "batterie_retour_decharge_v", True),
-                              ("batterie_coupure_v", "batterie_floating_v", True), ("batterie_floating_v", "batterie_absorption_v", False)):
+                              ("batterie_coupure_v", "batterie_floating_v", True), ("batterie_floating_v", "batterie_absorption_v", False),
+                              ("batterie_retour_reseau_v", "batterie_retour_batterie_v", True), ("batterie_retour_batterie_v", "batterie_absorption_v", False)):
         if cle in (bas, haut) and x.get(bas) and x.get(haut) and (x[bas] > x[haut] or (strict and x[bas] == x[haut])):
             return "%s (%s V) doit rester %s %s (%s V)" % (bas, x[bas], "sous" if strict else "au plus egal a", haut, x[haut])
     return ""
@@ -506,7 +583,7 @@ def arg(nom, defaut=None):
 
 
 def lire_felicity(port):
-    """v1.6 : registres 2110-215F, fonction 03 (lecture seule), esclave 1. Aucune ecriture Felicity n'existe dans ce programme."""
+    """v1.6 : registres 2110-215F, fonction 03 (lecture), esclave 1. Ecriture : ecrire_felicity (v1.7), un seul registre."""
     fc.PORT = port
     fd = fc.ouvrir()
     try:
@@ -606,6 +683,8 @@ def modifier():
             finally:
                 os.close(fd)
             ok_ecr, texte = (bool(ok) and (rep or "").startswith("(ACK")), "reponse %s" % rep
+        elif marque == "FELICITY":                               # v1.7 : meme adresse que la lecture (1)
+            ok_ecr, texte = ecrire_felicity(port, 1, cmd[0], cmd[1])
         else:
             ok_ecr, texte = ecrire_srne(port, adr, cmd[0], cmd[1])
         time.sleep(1.5)
@@ -640,7 +719,13 @@ def essai():
     assert preparer("MPP", "batterie_coupure_v", "22", 24.0) == ("PSDV22.0", 22.0)
     assert preparer("SRNE", "batterie_coupure_v", "44", 48.0) == ((0xE00D, 110), 44.0)
     assert preparer("SRNE", "charge_max_reseau_a", "30", 48.0) == ((0xE205, 300), 30)
-    for mauvais in (("MPP", "priorite_sortie", "5", 48.0), ("MPP", "batterie_coupure_v", "39", 48.0),
+    assert preparer("FELICITY", "batterie_retour_batterie_pct", "60", None) == ((0x2140, 60), 60)     # v1.7
+    f = {"batterie_coupure_pct": {"valeur": 5}, "batterie_retour_reseau_pct": {"valeur": 40}, "batterie_retour_batterie_pct": {"valeur": 85}}
+    assert not coherent(f, "batterie_retour_batterie_pct", 60) and coherent(f, "batterie_retour_batterie_pct", 40)
+    assert coherent({}, "batterie_retour_batterie_pct", 60)
+    assert modifiables("FELICITY", f)["batterie_retour_batterie_pct"][4][:3] == [10, 15, 20] and len(modifiables("FELICITY", f)) == 3
+    for mauvais in (("FELICITY", "batterie_retour_batterie_pct", "62", None), ("FELICITY", "batterie_retour_batterie_pct", "105", None),
+                    ("FELICITY", "batterie_type", "2", 48.0), ("FELICITY", "priorite_charge", "0", 48.0), ("FELICITY", "batterie_coupure_v", "46", None),("MPP", "priorite_sortie", "5", 48.0), ("MPP", "batterie_coupure_v", "39", 48.0),
                     ("MPP", "inexistant", "1", 48.0), ("MPP", "batterie_coupure_v", "44", None), ("SRNE", "priorite_charge", "3", 48.0)):
         try:
             preparer(*mauvais)
